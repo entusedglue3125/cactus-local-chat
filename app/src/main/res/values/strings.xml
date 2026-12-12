@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cactus Local Chat</string>
+    <string name="offline_badge">Offline On-Device</string>
+    <string name="camera_permission_rationale">Camera access is required to capture documents and photos locally for on-device OCR.</string>
+</resources>

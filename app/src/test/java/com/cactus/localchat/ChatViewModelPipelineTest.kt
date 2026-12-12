@@ -1,0 +1,362 @@
+package com.cactus.localchat
+
+import android.content.Context
+import android.os.PowerManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.testing.TestLifecycleOwner
+import androidx.test.core.app.ApplicationProvider
+import com.cactus.localchat.data.CactusInferenceRepository
+import com.cactus.localchat.model.ChatMessage
+import com.cactus.localchat.model.MessageRole
+import com.cactus.localchat.model.ModelVariant
+import com.cactus.localchat.thermal.ThermalBatteryGuard
+import com.cactus.localchat.ui.ChatViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ChatViewModelPipelineTest {
+
+    @get:Rule
+    val mainDispatcherRule = MainDispatcherRule()
+
+    private lateinit var context: Context
+    private lateinit var fakeEngine: FakeCactusEngineBridge
+    private lateinit var telemetrySource: FakeThermalTelemetrySource
+    private lateinit var thermalGuard: ThermalBatteryGuard
+    private lateinit var lifecycleOwner: TestLifecycleOwner
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        File(context.filesDir, "models").deleteRecursively()
+        fakeEngine = FakeCactusEngineBridge(isNativeAvailable = true)
+        telemetrySource = FakeThermalTelemetrySource(
+            thermalStatus = PowerManager.THERMAL_STATUS_NONE,
+            batteryTempC = 33.0f,
+            isCharging = false,
+            memoryUsageGb = 3.8f
+        )
+        thermalGuard = ThermalBatteryGuard(telemetrySource).apply { start() }
+        lifecycleOwner = TestLifecycleOwner(
+            initialState = Lifecycle.State.STARTED,
+            coroutineDispatcher = UnconfinedTestDispatcher(mainDispatcherRule.dispatcher.scheduler)
+        )
+    }
+
+    @After
+    fun tearDown() {
+        thermalGuard.stop()
+        File(context.filesDir, "models").deleteRecursively()
+    }
+
+    private fun createViewModel(scope: TestScope): ChatViewModel {
+        val repository = CactusInferenceRepository(
+            context = context,
+            engine = fakeEngine,
+            processLifecycle = lifecycleOwner.lifecycle,
+            scope = scope,
+            ioDispatcher = Dispatchers.IO
+        )
+        return ChatViewModel(
+            repository = repository,
+            thermalGuard = thermalGuard,
+            ioDispatcher = Dispatchers.IO
+        )
+    }
+
+    private fun waitForIdleCondition(
+        scope: TestScope,
+        timeoutMs: Long = 3_000L,
+        predicate: () -> Boolean
+    ) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!predicate() && System.currentTimeMillis() < deadline) {
+            scope.runCurrent()
+            Thread.sleep(10L)
+        }
+        scope.advanceUntilIdle()
+        assertTrue("Condition timed out after ${timeoutMs}ms", predicate())
+    }
+
+    @Test
+    fun twoStageMirageOcrInjectsOcrContextIntoActiveGemmaModel() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E2B)
+        createDummyModelFile(context, ModelVariant.MIRAGE)
+
+        val vm = createViewModel(this)
+        vm.toggleModelMode() // Switch to Eco: E2B
+        assertEquals(ModelVariant.GEMMA_4_E2B, vm.uiState.value.activeModel)
+
+        // Update context window to 4096; OCR mode allows up to 4096
+        vm.updateContextWindow(4096)
+
+        vm.attachImage("/tmp/receipt.jpg")
+        assertNotNull(vm.uiState.value.pendingAttachment)
+        assertFalse(vm.uiState.value.pendingAttachment!!.deepDocumentOcr)
+
+        fakeEngine.tokensToEmit = listOf("Total ", "is ", "$42.50.")
+        vm.sendMessage("What is the total?")
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && !it.isStreaming }
+        }
+
+        // Stage 1: Mirage ran
+        assertEquals(1, fakeEngine.initMirageCalls.size)
+        assertEquals(1, fakeEngine.runMirageOcrCalls.size)
+        assertEquals("/tmp/receipt.jpg", fakeEngine.runMirageOcrCalls.single().imagePath)
+
+        // Stage 2: Active Gemma 4 E2B received <ocr_context> with imagePath == null
+        assertEquals(1, fakeEngine.initModelCalls.size)
+        assertTrue(fakeEngine.initModelCalls.single().modelPath.contains("gemma-4-e2b"))
+        assertEquals(4096, fakeEngine.initModelCalls.single().nCtx)
+
+        val genCall = fakeEngine.generateCalls.single()
+        assertNull("Two-stage Mirage mode passes imagePath=null to LLM", genCall.imagePath)
+        assertTrue(genCall.prompt.contains("<ocr_context>"))
+        assertTrue(genCall.prompt.contains("TOTAL $42.50"))
+        assertTrue(genCall.prompt.contains("What is the total?"))
+
+        val userMsg = vm.uiState.value.messages.first { it.role == MessageRole.USER }
+        assertNotNull(userMsg.mirageOcrResult)
+        assertFalse(userMsg.usedDeepDocumentOcr)
+
+        val assistantMsg = vm.uiState.value.messages.first { it.role == MessageRole.ASSISTANT }
+        assertEquals("Total is $42.50.", assistantMsg.content)
+        assertEquals(ModelVariant.GEMMA_4_E2B.displayName, assistantMsg.modelLabel)
+    }
+
+    @Test
+    fun deepDocumentOcrBypassesMirageAndForcesGemma4E4B() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E2B)
+        createDummyModelFile(context, ModelVariant.MIRAGE)
+
+        val vm = createViewModel(this)
+        vm.toggleModelMode() // Currently Eco: E2B
+        assertEquals(ModelVariant.GEMMA_4_E2B, vm.uiState.value.activeModel)
+
+        vm.attachImage("/tmp/dense_contract.png")
+        vm.setDeepDocumentOcr(true)
+        assertTrue(vm.uiState.value.pendingAttachment!!.deepDocumentOcr)
+
+        fakeEngine.tokensToEmit = listOf("Clause 4.2 ", "verified.")
+        vm.sendMessage("Read clause 4.2")
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && !it.isStreaming }
+        }
+
+        // Mirage MUST NOT be initialized or executed
+        assertTrue("Mirage init must be bypassed", fakeEngine.initMirageCalls.isEmpty())
+        assertTrue("Mirage OCR must be bypassed", fakeEngine.runMirageOcrCalls.isEmpty())
+
+        // Gemma 4 E4B MUST be forced with direct imagePath
+        assertEquals(1, fakeEngine.initModelCalls.size)
+        assertTrue(fakeEngine.initModelCalls.single().modelPath.contains("gemma-4-e4b"))
+
+        val genCall = fakeEngine.generateCalls.single()
+        assertEquals("/tmp/dense_contract.png", genCall.imagePath)
+        assertFalse(genCall.prompt.contains("<ocr_context>"))
+
+        val userMsg = vm.uiState.value.messages.first { it.role == MessageRole.USER }
+        assertNull(userMsg.mirageOcrResult)
+        assertTrue(userMsg.usedDeepDocumentOcr)
+
+        val assistantMsg = vm.uiState.value.messages.first { it.role == MessageRole.ASSISTANT }
+        assertEquals(ModelVariant.GEMMA_4_E4B.displayName, assistantMsg.modelLabel)
+        assertTrue(assistantMsg.usedDeepDocumentOcr)
+    }
+
+    @Test
+    fun threadClampingContextWindowCapsAndSlidingWindowTrimmerAreEnforced() = runTest(mainDispatcherRule.dispatcher) {
+        val vm = createViewModel(this)
+
+        // Default 4 threads, clamped to 1..8
+        assertEquals(4, vm.uiState.value.config.cpuThreads)
+        vm.updateCpuThreads(0)
+        assertEquals(1, vm.uiState.value.config.cpuThreads)
+        vm.updateCpuThreads(16)
+        assertEquals(8, vm.uiState.value.config.cpuThreads)
+
+        // Context window caps: 2048 standard chat, 4096 OCR mode
+        vm.updateContextWindow(4096)
+        assertEquals(2048, vm.effectiveContextLimit(isOcrMode = false))
+        assertEquals(4096, vm.effectiveContextLimit(isOcrMode = true))
+
+        vm.updateContextWindow(512)
+        assertEquals(1024, vm.effectiveContextLimit(isOcrMode = false))
+        assertEquals(1024, vm.effectiveContextLimit(isOcrMode = true))
+
+        // Sliding window trimming preserves chronological order and latest turn
+        val turn1 = ChatMessage(id = "1", role = MessageRole.USER, content = "A".repeat(800)) // ~208 tokens
+        val turn2 = ChatMessage(id = "2", role = MessageRole.ASSISTANT, content = "B".repeat(800)) // ~208 tokens
+        val turn3 = ChatMessage(id = "3", role = MessageRole.USER, content = "C".repeat(800)) // ~208 tokens
+        val turn4 = ChatMessage(id = "4", role = MessageRole.ASSISTANT, content = "D".repeat(400)) // ~108 tokens
+
+        // Budget = maxContextTokens(1024) - reserved(512) = 512 tokens
+        // From end: turn4(108) + turn3(208) = 316 <= 512; adding turn2(+208=524) exceeds 512 -> stops.
+        val trimmed = vm.trimConversationHistory(
+            messages = listOf(turn1, turn2, turn3, turn4),
+            maxContextTokens = 1024,
+            reservedResponseTokens = 512
+        )
+        assertEquals(listOf("3", "4"), trimmed.map { it.id })
+
+        // Even if latest message alone exceeds budget, latest turn is always retained
+        val hugeLatest = ChatMessage(id = "latest", role = MessageRole.USER, content = "Z".repeat(5000))
+        val trimmedHuge = vm.trimConversationHistory(
+            messages = listOf(turn1, hugeLatest),
+            maxContextTokens = 1024,
+            reservedResponseTokens = 512
+        )
+        assertEquals(listOf("latest"), trimmedHuge.map { it.id })
+    }
+
+    @Test
+    fun severeThermalCancelsStreamingUnloadsModelsBlocksAndRecoversOnLight() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+
+        val startedLatch = CountDownLatch(1)
+        fakeEngine.tokensToEmit = listOf("Working")
+        fakeEngine.blockGenerateUntilCancelled = true
+        fakeEngine.activeGenerationStartedLatch = startedLatch
+
+        val vm = createViewModel(this)
+        vm.sendMessage("Start long generation")
+
+        val startDeadline = System.currentTimeMillis() + 2_000L
+        while (!startedLatch.await(10, TimeUnit.MILLISECONDS)) {
+            runCurrent()
+            if (System.currentTimeMillis() >= startDeadline) {
+                org.junit.Assert.fail("Generation should start")
+            }
+        }
+        waitForIdleCondition(this) {
+            vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && it.content.contains("Working") }
+        }
+
+        // Trigger THERMAL_STATUS_SEVERE
+        telemetrySource.emitThermalStatus(PowerManager.THERMAL_STATUS_SEVERE)
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.statusMessage == "Cooling down..." &&
+                fakeEngine.destroyCalls.isNotEmpty()
+        }
+
+        assertFalse(fakeEngine.cancelCalls.isEmpty())
+        assertEquals("Cooling down...", vm.uiState.value.thermalState.statusBannerMessage)
+
+        // Sending or opening session during cooldown is blocked and does not reload model
+        val initCountBeforeCooldownSend = fakeEngine.initModelCalls.size
+        val msgCountBeforeCooldownSend = vm.uiState.value.messages.size
+        vm.onChatSessionOpened()
+        vm.sendMessage("Should be blocked")
+        advanceUntilIdle()
+        assertEquals(initCountBeforeCooldownSend, fakeEngine.initModelCalls.size)
+        assertEquals(msgCountBeforeCooldownSend, vm.uiState.value.messages.size)
+        assertEquals("Cooling down...", vm.uiState.value.statusMessage)
+
+        // Recover to THERMAL_STATUS_LIGHT
+        fakeEngine.blockGenerateUntilCancelled = false
+        fakeEngine.tokensToEmit = listOf("Recovered!")
+        telemetrySource.emitThermalStatus(PowerManager.THERMAL_STATUS_LIGHT)
+
+        waitForIdleCondition(this) {
+            vm.uiState.value.statusMessage == null &&
+                !vm.uiState.value.thermalState.shouldUnloadModels
+        }
+
+        vm.sendMessage("Now recover")
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.lastOrNull()?.content == "Recovered!"
+        }
+        assertEquals(initCountBeforeCooldownSend + 1, fakeEngine.initModelCalls.size)
+    }
+
+    @Test
+    fun stopGenerationCancelsStreamingAndPreservesPartialResponse() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+
+        val startedLatch = CountDownLatch(1)
+        fakeEngine.tokensToEmit = listOf("Partial ", "answer")
+        fakeEngine.blockGenerateUntilCancelled = true
+        fakeEngine.activeGenerationStartedLatch = startedLatch
+
+        val vm = createViewModel(this)
+        vm.sendMessage("Tell me a story")
+
+        val stopStartDeadline = System.currentTimeMillis() + 2_000L
+        while (!startedLatch.await(10, TimeUnit.MILLISECONDS)) {
+            runCurrent()
+            if (System.currentTimeMillis() >= stopStartDeadline) {
+                org.junit.Assert.fail("Generation should start before stop")
+            }
+        }
+        waitForIdleCondition(this) {
+            vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && it.content == "Partial answer" }
+        }
+
+        vm.stopGeneration()
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.lastOrNull()?.isStreaming == false
+        }
+
+        assertFalse(fakeEngine.cancelCalls.isEmpty())
+        val assistantMsg = vm.uiState.value.messages.last { it.role == MessageRole.ASSISTANT }
+        assertEquals("Partial answer", assistantMsg.content)
+        assertFalse(assistantMsg.isStreaming)
+    }
+
+    @Test
+    fun missingModelWeightsProducesMissingModelErrorState() = runTest(mainDispatcherRule.dispatcher) {
+        val vm = createViewModel(this)
+
+        vm.onChatSessionOpened()
+        waitForIdleCondition(this) { vm.uiState.value.missingModelError != null }
+
+        val openErr = vm.uiState.value.missingModelError!!
+        assertEquals(ModelVariant.GEMMA_4_E4B, openErr.variant)
+        assertTrue(openErr.expectedDir.endsWith("models/gemma-4-e4b"))
+
+        vm.dismissMissingModelError()
+        assertNull(vm.uiState.value.missingModelError)
+
+        // Also test missing Mirage weights when sending image in standard OCR mode
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+        vm.attachImage("/tmp/doc.png")
+        vm.sendMessage("Extract text")
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating && vm.uiState.value.missingModelError != null
+        }
+        assertEquals(ModelVariant.MIRAGE, vm.uiState.value.missingModelError!!.variant)
+    }
+}

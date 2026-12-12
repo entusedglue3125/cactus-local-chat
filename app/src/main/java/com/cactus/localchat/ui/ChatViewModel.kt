@@ -1,0 +1,777 @@
+package com.cactus.localchat.ui
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.cactus.localchat.data.CactusInferenceRepository
+import com.cactus.localchat.data.LocalModelAutoUpdater
+import com.cactus.localchat.data.MissingModelException
+import com.cactus.localchat.data.ModelDownloader
+import com.cactus.localchat.data.NativeUnavailableException
+import com.cactus.localchat.model.ChatMessage
+import com.cactus.localchat.model.MessageRole
+import com.cactus.localchat.model.MissingModelError
+import com.cactus.localchat.model.ModelDownloadPreset
+import com.cactus.localchat.model.ModelImportResult
+import com.cactus.localchat.model.ModelLoadResult
+import com.cactus.localchat.model.ModelVariant
+import com.cactus.localchat.thermal.ThermalBatteryGuard
+import com.cactus.localchat.ui.state.ChatUiState
+import com.cactus.localchat.ui.state.PendingAttachment
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.UUID
+
+class ChatViewModel(
+    private val repository: CactusInferenceRepository,
+    private val thermalGuard: ThermalBatteryGuard,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val autoUpdater: LocalModelAutoUpdater? = null,
+    private val modelDownloader: ModelDownloader? = null
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow(
+        ChatUiState(
+            thermalState = thermalGuard.state.value,
+            autoUpdateConfig = autoUpdater?.config?.value ?: com.cactus.localchat.model.AutoUpdateConfig(),
+            autoUpdateState = autoUpdater?.state?.value ?: com.cactus.localchat.model.AutoUpdateState(),
+            downloadProgress = modelDownloader?.progress?.value ?: emptyMap()
+        )
+    )
+    val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
+
+    private var generationJob: Job? = null
+    private var activeGenerationId: Long = 0L
+    private var wasShouldUnloadModels: Boolean = false
+
+    init {
+        observeThermalState()
+        observeAutoUpdater()
+        observeModelDownloader()
+        refreshModelStorageInfo()
+    }
+
+    private fun observeModelDownloader() {
+        val downloader = modelDownloader ?: return
+        viewModelScope.launch {
+            downloader.progress.collect { progressMap ->
+                _uiState.update { it.copy(downloadProgress = progressMap) }
+            }
+        }
+    }
+
+    private fun observeAutoUpdater() {
+        val updater = autoUpdater ?: return
+        updater.bindCallbacks(
+            isGenerating = { _uiState.value.isGenerating },
+            onModelsUpdated = { updatedVariants ->
+                val refreshed = withContext(ioDispatcher) {
+                    repository.getAllModelStorageInfo()
+                }
+                _uiState.update { state ->
+                    val currentMissing = state.missingModelError
+                    state.copy(
+                        modelStorageInfo = refreshed,
+                        missingModelError = if (currentMissing != null && currentMissing.variant in updatedVariants) {
+                            null
+                        } else {
+                            currentMissing
+                        }
+                    )
+                }
+            }
+        )
+        viewModelScope.launch {
+            updater.config.collect { cfg ->
+                _uiState.update { it.copy(autoUpdateConfig = cfg) }
+            }
+        }
+        viewModelScope.launch {
+            updater.state.collect { updState ->
+                _uiState.update { it.copy(autoUpdateState = updState) }
+            }
+        }
+    }
+
+    private fun observeThermalState() {
+        viewModelScope.launch {
+            thermalGuard.state.collect { thermal ->
+                val enteringCooldown = thermal.shouldUnloadModels && !wasShouldUnloadModels
+                wasShouldUnloadModels = thermal.shouldUnloadModels
+
+                if (thermal.shouldUnloadModels) {
+                    val activeJob = generationJob
+                    if (activeJob != null && activeJob.isActive) {
+                        generationJob = null
+                        activeJob.cancel()
+                        repository.cancelActiveGeneration()
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            thermalState = thermal,
+                            isGenerating = false,
+                            statusMessage = thermal.statusBannerMessage
+                                ?: ThermalBatteryGuard.COOLING_DOWN_BANNER,
+                            messages = state.messages.map { msg ->
+                                if (msg.isStreaming) {
+                                    msg.copy(
+                                        isStreaming = false,
+                                        pausedReason = ThermalBatteryGuard.COOLING_DOWN_BANNER
+                                    )
+                                } else {
+                                    msg
+                                }
+                            }
+                        )
+                    }
+                    if (enteringCooldown) {
+                        repository.unloadAll()
+                    }
+                } else {
+                    _uiState.update { state ->
+                        val nextStatus = if (state.statusMessage == ThermalBatteryGuard.COOLING_DOWN_BANNER) {
+                            null
+                        } else {
+                            state.statusMessage
+                        }
+                        state.copy(
+                            thermalState = thermal,
+                            statusMessage = nextStatus
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onChatSessionOpened() {
+        thermalGuard.refreshMemorySnapshot()
+        viewModelScope.launch {
+            autoUpdater?.checkOnLaunchOrSettings()
+        }
+        val thermal = thermalGuard.state.value
+        if (thermal.shouldPauseGeneration || thermal.shouldUnloadModels) {
+            _uiState.update { state ->
+                state.copy(
+                    thermalState = thermal,
+                    statusMessage = thermal.statusBannerMessage ?: ThermalBatteryGuard.COOLING_DOWN_BANNER
+                )
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            val stateSnapshot = _uiState.value
+            val isOcrMode = stateSnapshot.pendingAttachment != null
+            val nCtx = effectiveContextLimit(isOcrMode)
+            val effectiveThreads = thermal.effectiveThreads(stateSnapshot.config.cpuThreads)
+
+            val loadResult = withContext(ioDispatcher) {
+                repository.ensureLlmLoaded(
+                    variant = stateSnapshot.activeModel,
+                    nCtx = nCtx,
+                    threads = effectiveThreads
+                )
+            }
+
+            when (loadResult) {
+                is ModelLoadResult.MissingModel -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            missingModelError = MissingModelError(
+                                variant = loadResult.variant,
+                                expectedDir = loadResult.expectedDir,
+                                message = "${loadResult.variant.displayName} weights not found in ${loadResult.expectedDir}"
+                            )
+                        )
+                    }
+                }
+                is ModelLoadResult.NativeUnavailable -> {
+                    _uiState.update { state ->
+                        state.copy(statusMessage = loadResult.reason)
+                    }
+                }
+                is ModelLoadResult.Error -> {
+                    _uiState.update { state ->
+                        state.copy(statusMessage = loadResult.message)
+                    }
+                }
+                is ModelLoadResult.Success -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            missingModelError = null,
+                            statusMessage = if (state.statusMessage == ThermalBatteryGuard.COOLING_DOWN_BANNER) {
+                                state.statusMessage
+                            } else {
+                                null
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun toggleModelMode() {
+        val nextVariant = if (_uiState.value.activeModel == ModelVariant.GEMMA_4_E4B) {
+            ModelVariant.GEMMA_4_E2B
+        } else {
+            ModelVariant.GEMMA_4_E4B
+        }
+        selectModelVariant(nextVariant)
+    }
+
+    fun selectModelVariant(variant: ModelVariant) {
+        if (variant == ModelVariant.MIRAGE) return
+        _uiState.update { state ->
+            state.copy(
+                activeModel = variant,
+                missingModelError = state.missingModelError?.takeIf { it.variant == variant }
+            )
+        }
+    }
+
+    fun attachImage(imagePath: String) {
+        _uiState.update { state ->
+            state.copy(
+                pendingAttachment = PendingAttachment(
+                    imagePath = imagePath,
+                    deepDocumentOcr = false
+                )
+            )
+        }
+    }
+
+    fun clearAttachment() {
+        _uiState.update { state ->
+            state.copy(pendingAttachment = null)
+        }
+    }
+
+    fun setDeepDocumentOcr(enabled: Boolean) {
+        _uiState.update { state ->
+            state.copy(
+                pendingAttachment = state.pendingAttachment?.copy(deepDocumentOcr = enabled)
+            )
+        }
+    }
+
+    fun sendMessage(userText: String) {
+        val trimmedText = userText.trim()
+        val stateSnapshot = _uiState.value
+        val attachment = stateSnapshot.pendingAttachment
+        if (trimmedText.isEmpty() && attachment == null) return
+        if (stateSnapshot.isGenerating) return
+
+        val thermal = thermalGuard.state.value
+        if (thermal.shouldPauseGeneration || thermal.shouldUnloadModels) {
+            _uiState.update { state ->
+                state.copy(
+                    thermalState = thermal,
+                    statusMessage = thermal.statusBannerMessage ?: ThermalBatteryGuard.COOLING_DOWN_BANNER
+                )
+            }
+            return
+        }
+
+        val isOcrMode = attachment != null
+        val useDeepDoc = attachment?.deepDocumentOcr == true
+        val nCtx = effectiveContextLimit(isOcrMode)
+        val effectiveThreads = thermal.effectiveThreads(stateSnapshot.config.cpuThreads)
+        val targetModel = if (useDeepDoc) ModelVariant.GEMMA_4_E4B else stateSnapshot.activeModel
+
+        val userMessageId = UUID.randomUUID().toString()
+        val assistantMessageId = UUID.randomUUID().toString()
+        val userContent = trimmedText.ifEmpty { "Analyze attached image." }
+        val userMessage = ChatMessage(
+            id = userMessageId,
+            role = MessageRole.USER,
+            content = userContent,
+            imagePath = attachment?.imagePath,
+            usedDeepDocumentOcr = useDeepDoc
+        )
+
+        _uiState.update { state ->
+            state.copy(
+                messages = state.messages + userMessage,
+                pendingAttachment = null,
+                missingModelError = null,
+                statusMessage = null,
+                isGenerating = true
+            )
+        }
+
+        val myGenerationId = ++activeGenerationId
+        generationJob = viewModelScope.launch {
+            var assistantAdded = false
+            try {
+                val ocrContext: String?
+                val streamImagePath: String?
+
+                if (attachment != null && !useDeepDoc) {
+                    val ocrResult = withContext(ioDispatcher) {
+                        repository.runMirageOcr(attachment.imagePath, effectiveThreads)
+                    }
+                    val parsedOcr = ocrResult.getOrElse { error -> throw error }
+                    _uiState.update { state ->
+                        state.copy(
+                            messages = state.messages.map { msg ->
+                                if (msg.id == userMessageId) {
+                                    msg.copy(mirageOcrResult = parsedOcr)
+                                } else {
+                                    msg
+                                }
+                            }
+                        )
+                    }
+                    ocrContext = repository.formatOcrContext(parsedOcr)
+                    streamImagePath = null
+                } else if (attachment != null) {
+                    ocrContext = null
+                    streamImagePath = attachment.imagePath
+                } else {
+                    ocrContext = null
+                    streamImagePath = null
+                }
+
+                val historyForPrompt = trimConversationHistory(
+                    messages = _uiState.value.messages,
+                    maxContextTokens = nCtx
+                )
+                val prompt = buildPrompt(
+                    trimmedMessages = historyForPrompt,
+                    activeTurnId = userMessageId,
+                    ocrContext = ocrContext
+                )
+
+                val assistantPlaceholder = ChatMessage(
+                    id = assistantMessageId,
+                    role = MessageRole.ASSISTANT,
+                    content = "",
+                    usedDeepDocumentOcr = useDeepDoc,
+                    modelLabel = targetModel.displayName,
+                    isStreaming = true
+                )
+                assistantAdded = true
+                _uiState.update { state ->
+                    state.copy(messages = state.messages + assistantPlaceholder)
+                }
+
+                val contentBuilder = StringBuilder()
+                repository.generateStream(
+                    variant = targetModel,
+                    prompt = prompt,
+                    imagePath = streamImagePath,
+                    nCtx = nCtx,
+                    temperature = stateSnapshot.config.temperature,
+                    threads = effectiveThreads,
+                    interTokenDelayMsProvider = { thermalGuard.state.value.interTokenDelayMs }
+                ).collect { token ->
+                    contentBuilder.append(token)
+                    val accumulated = contentBuilder.toString()
+                    _uiState.update { state ->
+                        state.copy(
+                            messages = state.messages.map { msg ->
+                                if (msg.id == assistantMessageId) {
+                                    msg.copy(content = accumulated)
+                                } else {
+                                    msg
+                                }
+                            }
+                        )
+                    }
+                }
+
+                if (activeGenerationId != myGenerationId) return@launch
+                _uiState.update { state ->
+                    state.copy(
+                        isGenerating = false,
+                        messages = state.messages.map { msg ->
+                            if (msg.id == assistantMessageId) {
+                                msg.copy(isStreaming = false)
+                            } else {
+                                msg
+                            }
+                        }
+                    )
+                }
+                thermalGuard.refreshMemorySnapshot()
+            } catch (_: CancellationException) {
+                val cooldownActive = thermalGuard.state.value.let {
+                    it.shouldPauseGeneration || it.shouldUnloadModels
+                }
+                val pauseReason = if (cooldownActive) {
+                    ThermalBatteryGuard.COOLING_DOWN_BANNER
+                } else {
+                    null
+                }
+                _uiState.update { state ->
+                    val isCurrent = activeGenerationId == myGenerationId
+                    state.copy(
+                        isGenerating = if (isCurrent) false else state.isGenerating,
+                        messages = state.messages.map { msg ->
+                            if (msg.id == assistantMessageId && msg.isStreaming) {
+                                msg.copy(
+                                    isStreaming = false,
+                                    pausedReason = pauseReason ?: msg.pausedReason
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                    )
+                }
+            } catch (mme: MissingModelException) {
+                _uiState.update { state ->
+                    val isCurrent = activeGenerationId == myGenerationId
+                    val cleanedMessages = if (assistantAdded) {
+                        state.messages.filterNot { it.id == assistantMessageId && it.content.isEmpty() }
+                    } else {
+                        state.messages
+                    }
+                    state.copy(
+                        isGenerating = if (isCurrent) false else state.isGenerating,
+                        messages = cleanedMessages.map { msg ->
+                            if (msg.id == assistantMessageId) msg.copy(isStreaming = false) else msg
+                        },
+                        missingModelError = MissingModelError(
+                            variant = mme.variant,
+                            expectedDir = mme.expectedDir,
+                            message = mme.message
+                        )
+                    )
+                }
+            } catch (nue: NativeUnavailableException) {
+                _uiState.update { state ->
+                    val isCurrent = activeGenerationId == myGenerationId
+                    val cleanedMessages = if (assistantAdded) {
+                        state.messages.filterNot { it.id == assistantMessageId && it.content.isEmpty() }
+                    } else {
+                        state.messages
+                    }
+                    state.copy(
+                        isGenerating = if (isCurrent) false else state.isGenerating,
+                        messages = cleanedMessages.map { msg ->
+                            if (msg.id == assistantMessageId) msg.copy(isStreaming = false) else msg
+                        },
+                        statusMessage = nue.message
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update { state ->
+                    val isCurrent = activeGenerationId == myGenerationId
+                    val cleanedMessages = if (assistantAdded) {
+                        state.messages.filterNot { it.id == assistantMessageId && it.content.isEmpty() }
+                    } else {
+                        state.messages
+                    }
+                    state.copy(
+                        isGenerating = if (isCurrent) false else state.isGenerating,
+                        messages = cleanedMessages.map { msg ->
+                            if (msg.id == assistantMessageId) msg.copy(isStreaming = false) else msg
+                        },
+                        statusMessage = t.message ?: "Inference failed"
+                    )
+                }
+            } finally {
+                if (activeGenerationId == myGenerationId) {
+                    generationJob = null
+                }
+            }
+        }
+    }
+
+    fun stopGeneration() {
+        val activeJob = generationJob
+        generationJob = null
+        activeJob?.cancel()
+        repository.cancelActiveGeneration()
+        _uiState.update { state ->
+            state.copy(
+                isGenerating = false,
+                messages = state.messages.map { msg ->
+                    if (msg.isStreaming) {
+                        msg.copy(isStreaming = false)
+                    } else {
+                        msg
+                    }
+                }
+            )
+        }
+    }
+
+    fun dismissMissingModelError() {
+        _uiState.update { state ->
+            state.copy(missingModelError = null)
+        }
+    }
+
+    fun updateTemperature(value: Float) {
+        val clamped = value.coerceIn(MIN_TEMPERATURE, MAX_TEMPERATURE)
+        _uiState.update { state ->
+            state.copy(config = state.config.copy(temperature = clamped))
+        }
+    }
+
+    fun updateContextWindow(tokens: Int) {
+        val clamped = tokens.coerceIn(MIN_CONTEXT_WINDOW, MAX_OCR_CONTEXT_WINDOW)
+        _uiState.update { state ->
+            state.copy(config = state.config.copy(contextWindow = clamped))
+        }
+    }
+
+    fun updateCpuThreads(threads: Int) {
+        val clamped = threads.coerceIn(MIN_CPU_THREADS, MAX_CPU_THREADS)
+        _uiState.update { state ->
+            state.copy(config = state.config.copy(cpuThreads = clamped))
+        }
+    }
+
+    fun setAutoUnloadOnBackground(enabled: Boolean) {
+        repository.setAutoUnloadEnabled(enabled)
+        _uiState.update { state ->
+            state.copy(config = state.config.copy(autoUnloadOnBackground = enabled))
+        }
+    }
+
+    fun setThermalAutoThrottling(enabled: Boolean) {
+        thermalGuard.setAutoThrottlingEnabled(enabled)
+        _uiState.update { state ->
+            state.copy(
+                config = state.config.copy(thermalAutoThrottling = enabled),
+                thermalState = thermalGuard.state.value
+            )
+        }
+    }
+
+    fun importModel(uri: Uri, targetVariant: ModelVariant, displayName: String? = null) {
+        viewModelScope.launch {
+            val result = withContext(ioDispatcher) {
+                repository.importModelFromUri(uri, targetVariant, displayName)
+            }
+            when (result) {
+                is ModelImportResult.Success -> {
+                    val refreshed = withContext(ioDispatcher) {
+                        repository.getAllModelStorageInfo()
+                    }
+                    _uiState.update { state ->
+                        val importedName = result.info.fileName ?: targetVariant.displayName
+                        state.copy(
+                            modelStorageInfo = refreshed,
+                            missingModelError = state.missingModelError?.takeIf { it.variant != targetVariant },
+                            lastImportMessage = "Imported $importedName (${targetVariant.displayName})"
+                        )
+                    }
+                }
+                is ModelImportResult.Failure -> {
+                    _uiState.update { state ->
+                        state.copy(lastImportMessage = "Import failed: ${result.reason}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshModelStorageInfo() {
+        viewModelScope.launch {
+            val info = withContext(ioDispatcher) {
+                repository.getAllModelStorageInfo()
+            }
+            _uiState.update { state ->
+                state.copy(modelStorageInfo = info)
+            }
+        }
+    }
+
+    fun onModelManagerOpened() {
+        refreshModelStorageInfo()
+        viewModelScope.launch {
+            autoUpdater?.checkOnLaunchOrSettings()
+        }
+    }
+
+    fun setWatchFolder(treeUri: Uri) {
+        val updater = autoUpdater ?: return
+        updater.setWatchFolderUri(treeUri)
+        viewModelScope.launch {
+            updater.checkForUpdatesIfDue(force = true)
+        }
+    }
+
+    fun clearWatchFolder() {
+        autoUpdater?.clearWatchFolder()
+    }
+
+    fun setAutoUpdateEnabled(enabled: Boolean) {
+        autoUpdater?.setAutoUpdateEnabled(enabled)
+    }
+
+    fun setPeriodicAutoUpdateEnabled(enabled: Boolean) {
+        autoUpdater?.setPeriodicCheckEnabled(enabled)
+    }
+
+    fun checkForModelUpdatesNow() {
+        val updater = autoUpdater ?: return
+        viewModelScope.launch {
+            updater.checkForUpdatesIfDue(force = true)
+        }
+    }
+
+    fun downloadPresetsFor(variant: ModelVariant): List<ModelDownloadPreset> {
+        return modelDownloader?.presetsFor(variant)
+            ?: ModelDownloader.DEFAULT_PRESETS.filter { it.variant == variant }
+    }
+
+    fun startModelDownload(
+        variant: ModelVariant,
+        url: String,
+        preferredFileName: String? = null
+    ) {
+        val downloader = modelDownloader ?: return
+        downloader.startDownload(
+            variant = variant,
+            url = url,
+            preferredFileName = preferredFileName,
+            onCompleted = { result ->
+                when (result) {
+                    is ModelImportResult.Success -> {
+                        val refreshed = withContext(ioDispatcher) {
+                            repository.getAllModelStorageInfo()
+                        }
+                        _uiState.update { state ->
+                            val downloadedName = result.info.fileName ?: variant.displayName
+                            state.copy(
+                                modelStorageInfo = refreshed,
+                                missingModelError = state.missingModelError?.takeIf { it.variant != variant },
+                                lastImportMessage = "Downloaded $downloadedName (${variant.displayName})"
+                            )
+                        }
+                    }
+                    is ModelImportResult.Failure -> {
+                        _uiState.update { state ->
+                            state.copy(lastImportMessage = "Download failed: ${result.reason}")
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    fun cancelModelDownload(variant: ModelVariant) {
+        modelDownloader?.cancelDownload(variant)
+    }
+
+    fun clearImportMessage() {
+        _uiState.update { state ->
+            state.copy(lastImportMessage = null)
+        }
+    }
+
+    fun effectiveContextLimit(isOcrMode: Boolean): Int {
+        val configured = _uiState.value.config.contextWindow
+        return if (isOcrMode) {
+            configured.coerceIn(MIN_CONTEXT_WINDOW, MAX_OCR_CONTEXT_WINDOW)
+        } else {
+            configured.coerceIn(MIN_CONTEXT_WINDOW, MAX_CHAT_CONTEXT_WINDOW)
+        }
+    }
+
+    fun trimConversationHistory(
+        messages: List<ChatMessage>,
+        maxContextTokens: Int,
+        reservedResponseTokens: Int = DEFAULT_RESERVED_RESPONSE_TOKENS
+    ): List<ChatMessage> {
+        if (messages.isEmpty()) return emptyList()
+
+        val budget = (maxContextTokens - reservedResponseTokens).coerceAtLeast(MIN_HISTORY_TOKEN_BUDGET)
+        val retained = ArrayList<ChatMessage>(messages.size)
+        val latest = messages.last()
+        retained.add(latest)
+        var usedTokens = estimateMessageTokens(latest.content)
+
+        for (i in messages.lastIndex - 1 downTo 0) {
+            val candidate = messages[i]
+            val cost = estimateMessageTokens(candidate.content)
+            if (usedTokens + cost <= budget) {
+                retained.add(candidate)
+                usedTokens += cost
+            } else {
+                break
+            }
+        }
+
+        retained.reverse()
+        return retained
+    }
+
+    private fun buildPrompt(
+        trimmedMessages: List<ChatMessage>,
+        activeTurnId: String,
+        ocrContext: String?
+    ): String {
+        return buildString {
+            trimmedMessages.forEachIndexed { index, message ->
+                if (index > 0) appendLine()
+                val roleLabel = when (message.role) {
+                    MessageRole.USER -> "User"
+                    MessageRole.ASSISTANT -> "Assistant"
+                    MessageRole.SYSTEM -> "System"
+                }
+                if (message.id == activeTurnId && !ocrContext.isNullOrBlank()) {
+                    appendLine("$roleLabel:")
+                    appendLine(ocrContext)
+                    append(message.content)
+                } else {
+                    append("$roleLabel: ${message.content}")
+                }
+            }
+            appendLine()
+            append("Assistant:")
+        }
+    }
+
+    companion object {
+        const val MIN_CONTEXT_WINDOW = 1024
+        const val MAX_CHAT_CONTEXT_WINDOW = 2048
+        const val MAX_OCR_CONTEXT_WINDOW = 4096
+        const val DEFAULT_RESERVED_RESPONSE_TOKENS = 512
+        const val MIN_HISTORY_TOKEN_BUDGET = 256
+        const val MIN_TEMPERATURE = 0.0f
+        const val MAX_TEMPERATURE = 1.0f
+        const val MIN_CPU_THREADS = 1
+        const val MAX_CPU_THREADS = 8
+
+        fun estimateMessageTokens(text: String): Int = (text.length + 3) / 4 + 8
+
+        fun factory(
+            repository: CactusInferenceRepository,
+            thermalGuard: ThermalBatteryGuard,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+            autoUpdater: LocalModelAutoUpdater? = null,
+            modelDownloader: ModelDownloader? = null
+        ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                if (modelClass.isAssignableFrom(ChatViewModel::class.java)) {
+                    return ChatViewModel(
+                        repository = repository,
+                        thermalGuard = thermalGuard,
+                        ioDispatcher = ioDispatcher,
+                        autoUpdater = autoUpdater,
+                        modelDownloader = modelDownloader
+                    ) as T
+                }
+                throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+            }
+        }
+    }
+}

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cactus_background">#0D0D0F</color>
+    <color name="cactus_surface">#16161A</color>
+    <color name="cactus_surface_variant">#1E1E24</color>
+    <color name="cactus_outline">#2A2A32</color>
+    <color name="cactus_on_background">#F4F4F6</color>
+    <color name="cactus_on_surface_variant">#9CA3AF</color>
+    <color name="cactus_primary">#E4E4E7</color>
+    <color name="cactus_on_primary">#27272F</color>
+</resources>
