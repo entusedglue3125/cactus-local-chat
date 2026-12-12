@@ -392,4 +392,49 @@ class ChatViewModelPipelineTest {
         assertTrue(assistantMsg.content.contains("Gemma 4 E4B"))
         assertFalse(assistantMsg.isStreaming)
     }
+
+    @Test
+    fun mirageDescriptionFlowsIntoGemmaAndPersistsAcrossFollowUpTurns() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+        createDummyModelFile(context, ModelVariant.MIRAGE)
+        fakeEngine.mirageJsonResponse = """
+            {
+              "description": "A developer debugging Kotlin code on a glowing gaming laptop.",
+              "objects": ["laptop", "keyboard"],
+              "text": [{"text": "ChatViewModel.kt", "confidence": 0.94}]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(this)
+        vm.attachImage("/tmp/laptop_screen.jpg")
+        fakeEngine.tokensToEmit = listOf("This photo shows a developer debugging Kotlin code.")
+        vm.sendMessage("Explain what you see")
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && !it.isStreaming }
+        }
+
+        val firstPrompt = fakeEngine.generateCalls.first().prompt
+        assertTrue(firstPrompt.contains("<ocr_context>"))
+        assertTrue(firstPrompt.contains("scene: A developer debugging Kotlin code on a glowing gaming laptop."))
+        assertTrue(firstPrompt.contains("Based on the Cactus Mirage visual description"))
+        assertTrue(firstPrompt.contains("Explain what you see"))
+
+        fakeEngine.tokensToEmit = listOf("The visible filename is ChatViewModel.kt.")
+        vm.sendMessage("What file is open?")
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.count { it.role == MessageRole.ASSISTANT && !it.isStreaming } == 2
+        }
+
+        val followUpPrompt = fakeEngine.generateCalls.last().prompt
+        assertTrue(
+            "Follow-up turn must retain compact Mirage description context",
+            followUpPrompt.contains("scene: A developer debugging Kotlin code on a glowing gaming laptop.")
+        )
+        assertTrue(followUpPrompt.contains("ChatViewModel.kt"))
+        assertFalse("Follow-up turn compacts out verbose raw_json", followUpPrompt.contains("raw_json:"))
+    }
 }

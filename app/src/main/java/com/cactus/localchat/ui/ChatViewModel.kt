@@ -362,9 +362,11 @@ class ChatViewModel(
                     streamImagePath = null
                 }
 
+                val historyBudget = (nCtx - (ocrContext?.let(::estimateMessageTokens) ?: 0))
+                    .coerceAtLeast(MIN_HISTORY_TOKEN_BUDGET + DEFAULT_RESERVED_RESPONSE_TOKENS)
                 val historyForPrompt = trimConversationHistory(
                     messages = _uiState.value.messages,
-                    maxContextTokens = nCtx
+                    maxContextTokens = historyBudget
                 )
                 val prompt = buildPrompt(
                     trimmedMessages = historyForPrompt,
@@ -863,6 +865,12 @@ class ChatViewModel(
                 if (message.id == activeTurnId && !ocrContext.isNullOrBlank()) {
                     appendLine("$roleLabel:")
                     appendLine(ocrContext)
+                    append(
+                        "Based on the Cactus Mirage visual description, objects, and OCR text above, explain clearly what is shown in the image and respond to: ${message.content}"
+                    )
+                } else if (message.role == MessageRole.USER && message.mirageOcrResult != null) {
+                    appendLine("$roleLabel:")
+                    appendLine(repository.formatOcrContext(message.mirageOcrResult, compact = true))
                     append(message.content)
                 } else {
                     append("$roleLabel: ${message.content}")

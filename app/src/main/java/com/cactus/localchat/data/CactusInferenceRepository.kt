@@ -341,10 +341,15 @@ class CactusInferenceRepository(
 
         return try {
             val root = JSONObject(rawJson)
-            val sceneDescription = listOf("scene_description", "sceneDescription", "scene", "caption", "description")
-                .firstNotNullOfOrNull { key ->
-                    root.optNonNullString(key).takeIf { it.isNotBlank() }
-                } ?: ""
+            val sceneParts = linkedSetOf<String>()
+            listOf("scene_description", "sceneDescription", "description", "scene", "caption", "summary")
+                .forEach { key ->
+                    val candidate = root.optNonNullString(key).trim()
+                    if (candidate.isNotBlank()) {
+                        sceneParts.add(candidate)
+                    }
+                }
+            val sceneDescription = sceneParts.joinToString(" — ")
 
             val objects = mutableListOf<String>()
             val objectsArray = root.optJSONArray("objects")
@@ -508,7 +513,10 @@ class CactusInferenceRepository(
         }
     }
 
-    fun formatOcrContext(result: MirageOcrResult): String {
+    fun formatOcrContext(
+        result: MirageOcrResult,
+        compact: Boolean = false
+    ): String {
         return buildString {
             appendLine("<ocr_context>")
             appendLine("scene: ${result.sceneDescription}")
@@ -518,8 +526,15 @@ class CactusInferenceRepository(
                 val conf = String.format(Locale.US, "%.2f", block.confidence)
                 appendLine("- [conf=$conf] ${block.text}")
             }
-            appendLine("raw_json:")
-            appendLine(result.rawJson)
+            if (!compact) {
+                val trimmedJson = if (result.rawJson.length > MAX_PROMPT_RAW_JSON_CHARS) {
+                    result.rawJson.take(MAX_PROMPT_RAW_JSON_CHARS) + "...(truncated)"
+                } else {
+                    result.rawJson
+                }
+                appendLine("raw_json:")
+                appendLine(trimmedJson)
+            }
             append("</ocr_context>")
         }
     }
@@ -994,6 +1009,7 @@ class CactusInferenceRepository(
 
     companion object {
         private const val DEFAULT_COPY_BUFFER_SIZE = 64 * 1024
+        private const val MAX_PROMPT_RAW_JSON_CHARS = 1200
         val RECOGNIZED_MODEL_EXTENSIONS = setOf(
             "cact",
             "gguf",

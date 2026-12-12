@@ -1126,7 +1126,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
         return env->NewStringUTF("");
     }
 
-    const char* primary_opts = R"({"sections":["objects","text"],"fields":["bbox","conf"]})";
+    const char* primary_opts = R"({"sections":["description","scene","objects","text"],"fields":["bbox","conf"]})";
     int rc = cactus_describe(
         rgb.data(),
         width,
@@ -1137,6 +1137,19 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
         output.data(),
         static_cast<int>(output.size())
     );
+    if (rc < 0) {
+        std::memset(output.data(), 0, output.size());
+        rc = cactus_describe(
+            rgb.data(),
+            width,
+            height,
+            R"({"sections":["description","objects","text"],"fields":["bbox","conf"]})",
+            nullptr,
+            nullptr,
+            output.data(),
+            static_cast<int>(output.size())
+        );
+    }
     if (rc < 0) {
         std::memset(output.data(), 0, output.size());
         rc = cactus_describe(
@@ -1156,7 +1169,9 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
         return env->NewStringUTF("");
     }
 
-    return env->NewStringUTF(output.data());
+    std::string json_out(output.data());
+    std::u16string utf16 = pop_complete_utf8_to_utf16(json_out);
+    return env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
 }
 
 JNIEXPORT void JNICALL
