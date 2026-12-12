@@ -188,6 +188,7 @@ data class ModelDownloadPreset(
 enum class ModelDownloadStatus {
     IDLE,
     DOWNLOADING,
+    PAUSED,
     COMPLETED,
     CANCELLED,
     ERROR
@@ -197,6 +198,7 @@ data class ModelDownloadProgress(
     val variant: ModelVariant,
     val status: ModelDownloadStatus = ModelDownloadStatus.IDLE,
     val fileName: String? = null,
+    val downloadUrl: String? = null,
     val bytesDownloaded: Long = 0L,
     val totalBytes: Long = -1L,
     val errorMessage: String? = null
@@ -221,7 +223,7 @@ enum class AppUpdateStatus {
 }
 
 data class AppUpdateState(
-    val currentVersion: String = "1.0.3",
+    val currentVersion: String = "1.0.4",
     val status: AppUpdateStatus = AppUpdateStatus.IDLE,
     val latestVersion: String? = null,
     val apkName: String? = null,

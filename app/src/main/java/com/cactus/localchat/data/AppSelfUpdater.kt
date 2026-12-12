@@ -89,7 +89,8 @@ class AppSelfUpdater(
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val releaseApiUrl: String = LATEST_RELEASE_API_URL
+    private val releaseApiUrl: String = LATEST_RELEASE_API_URL,
+    private val onDownloadStarted: () -> Unit = {}
 ) {
     private val checkMutex = Mutex()
     private val installedVersion: String = resolveInstalledVersionName(context)
@@ -191,6 +192,7 @@ class AppSelfUpdater(
         }
 
         downloadJob?.cancel()
+        onDownloadStarted()
         downloadJob = scope.launch {
             val activeState = if (current.apkDownloadUrl.isNullOrBlank()) {
                 checkForUpdate(force = true)
@@ -418,7 +420,7 @@ class AppSelfUpdater(
             return runCatching {
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(context.packageName, 0).versionName
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.0.3"
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "1.0.4"
         }
     }
 }

@@ -696,49 +696,12 @@ class CactusInferenceRepository(
             val sha256Hex = digest.digest().joinToString("") { byte ->
                 "%02x".format(Locale.US, byte)
             }
-            if (normalizedExpectedSha != null && sha256Hex != normalizedExpectedSha) {
-                tempFile.delete()
-                return@withContext ModelImportResult.Failure(
-                    "SHA-256 mismatch for $resolvedName (expected $normalizedExpectedSha, got $sha256Hex)"
-                )
-            }
-
-            // Ensure any active mmap handle for this variant is closed before replacing weights on disk.
-            unloadVariantIfActive(targetVariant)
-
-            val destFile = File(targetDir, resolvedName)
-            if (destFile.exists()) {
-                destFile.delete()
-            }
-            if (!tempFile.renameTo(destFile)) {
-                tempFile.copyTo(destFile, overwrite = true)
-                tempFile.delete()
-            }
-
-            if (!destFile.name.lowercase(Locale.US).startsWith("mmproj")) {
-                targetDir.listFiles()?.forEach { existing ->
-                    if (
-                        existing.isFile &&
-                        existing.name != destFile.name &&
-                        !existing.name.startsWith(".") &&
-                        !existing.name.lowercase(Locale.US).startsWith("mmproj")
-                    ) {
-                        existing.delete()
-                    }
-                }
-            }
-
-            File(targetDir, "${destFile.name}.sha256").writeText(sha256Hex)
-
-            ModelImportResult.Success(
-                ModelStorageInfo(
-                    variant = targetVariant,
-                    isInstalled = true,
-                    fileName = destFile.name,
-                    filePath = destFile.absolutePath,
-                    sizeBytes = destFile.length(),
-                    sha256 = sha256Hex
-                )
+            finalizePreparedModelFileLocked(
+                targetVariant = targetVariant,
+                resolvedName = resolvedName,
+                tempFile = tempFile,
+                sha256Hex = sha256Hex,
+                normalizedExpectedSha = normalizedExpectedSha
             )
         } catch (ce: CancellationException) {
             tempFile.delete()
@@ -747,6 +710,125 @@ class CactusInferenceRepository(
             tempFile.delete()
             ModelImportResult.Failure(t.message ?: "Model import failed")
         }
+    }
+
+    /**
+     * Installs an already-downloaded file (such as a resumed `.part` file) into `filesDir/models/<variant>/`,
+     * computing SHA-256 and atomically replacing any previous weights for that variant.
+     */
+    suspend fun installPreparedModelFile(
+        targetVariant: ModelVariant,
+        rawFileName: String,
+        preparedFile: File,
+        expectedSha256: String? = null
+    ): ModelImportResult = withContext(ioDispatcher) {
+        val targetDir = modelDirectoryFor(targetVariant)
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            return@withContext ModelImportResult.Failure(
+                "Unable to create model directory ${targetDir.absolutePath}"
+            )
+        }
+
+        val resolvedName = sanitizeFilename(rawFileName)
+        val ext = resolvedName.substringAfterLast('.', "").lowercase(Locale.US)
+        if (
+            resolvedName.isBlank() ||
+            resolvedName.startsWith(".") ||
+            resolvedName.all { it == '.' } ||
+            resolvedName.endsWith(".sha256", ignoreCase = true) ||
+            resolvedName.endsWith(".tmp", ignoreCase = true) ||
+            ext !in RECOGNIZED_MODEL_EXTENSIONS
+        ) {
+            return@withContext ModelImportResult.Failure("Invalid model filename: $resolvedName")
+        }
+
+        if (!preparedFile.isFile || preparedFile.length() <= 0L) {
+            return@withContext ModelImportResult.Failure("Downloaded file is missing or empty (0 bytes)")
+        }
+
+        val stagedTemp = File(targetDir, ".$resolvedName.${System.currentTimeMillis()}.tmp")
+        try {
+            if (!preparedFile.renameTo(stagedTemp)) {
+                preparedFile.copyTo(stagedTemp, overwrite = true)
+                preparedFile.delete()
+            }
+            val normalizedExpectedSha = expectedSha256?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+            val sha256Hex = computeSha256(stagedTemp) ?: run {
+                stagedTemp.delete()
+                return@withContext ModelImportResult.Failure("Unable to compute SHA-256 for $resolvedName")
+            }
+            finalizePreparedModelFileLocked(
+                targetVariant = targetVariant,
+                resolvedName = resolvedName,
+                tempFile = stagedTemp,
+                sha256Hex = sha256Hex,
+                normalizedExpectedSha = normalizedExpectedSha
+            )
+        } catch (ce: CancellationException) {
+            stagedTemp.delete()
+            throw ce
+        } catch (t: Throwable) {
+            stagedTemp.delete()
+            ModelImportResult.Failure(t.message ?: "Model installation failed")
+        }
+    }
+
+    fun partialDownloadDirFor(variant: ModelVariant): File {
+        return File(modelDirectoryFor(variant), ".download")
+    }
+
+    private suspend fun finalizePreparedModelFileLocked(
+        targetVariant: ModelVariant,
+        resolvedName: String,
+        tempFile: File,
+        sha256Hex: String,
+        normalizedExpectedSha: String?
+    ): ModelImportResult {
+        val targetDir = modelDirectoryFor(targetVariant)
+        if (normalizedExpectedSha != null && sha256Hex != normalizedExpectedSha) {
+            tempFile.delete()
+            return ModelImportResult.Failure(
+                "SHA-256 mismatch for $resolvedName (expected $normalizedExpectedSha, got $sha256Hex)"
+            )
+        }
+
+        // Ensure any active mmap handle for this variant is closed before replacing weights on disk.
+        unloadVariantIfActive(targetVariant)
+
+        val destFile = File(targetDir, resolvedName)
+        if (destFile.exists()) {
+            destFile.delete()
+        }
+        if (!tempFile.renameTo(destFile)) {
+            tempFile.copyTo(destFile, overwrite = true)
+            tempFile.delete()
+        }
+
+        if (!destFile.name.lowercase(Locale.US).startsWith("mmproj")) {
+            targetDir.listFiles()?.forEach { existing ->
+                if (
+                    existing.isFile &&
+                    existing.name != destFile.name &&
+                    !existing.name.startsWith(".") &&
+                    !existing.name.lowercase(Locale.US).startsWith("mmproj")
+                ) {
+                    existing.delete()
+                }
+            }
+        }
+
+        File(targetDir, "${destFile.name}.sha256").writeText(sha256Hex)
+
+        return ModelImportResult.Success(
+            ModelStorageInfo(
+                variant = targetVariant,
+                isInstalled = true,
+                fileName = destFile.name,
+                filePath = destFile.absolutePath,
+                sizeBytes = destFile.length(),
+                sha256 = sha256Hex
+            )
+        )
     }
 
     suspend fun getAllModelStorageInfo(): List<ModelStorageInfo> = withContext(ioDispatcher) {

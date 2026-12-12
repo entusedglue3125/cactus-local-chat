@@ -680,28 +680,49 @@ class ChatViewModel(
             url = url,
             preferredFileName = preferredFileName,
             onCompleted = { result ->
-                when (result) {
-                    is ModelImportResult.Success -> {
-                        val refreshed = withContext(ioDispatcher) {
-                            repository.getAllModelStorageInfo()
-                        }
-                        _uiState.update { state ->
-                            val downloadedName = result.info.fileName ?: variant.displayName
-                            state.copy(
-                                modelStorageInfo = refreshed,
-                                missingModelError = state.missingModelError?.takeIf { it.variant != variant },
-                                lastImportMessage = "Downloaded $downloadedName (${variant.displayName})"
-                            )
-                        }
-                    }
-                    is ModelImportResult.Failure -> {
-                        _uiState.update { state ->
-                            state.copy(lastImportMessage = "Download failed: ${result.reason}")
-                        }
-                    }
-                }
+                onModelDownloadCompleted(variant, result)
             }
         )
+    }
+
+    fun pauseModelDownload(variant: ModelVariant) {
+        modelDownloader?.pauseDownload(variant)
+    }
+
+    fun resumeModelDownload(variant: ModelVariant) {
+        val downloader = modelDownloader ?: return
+        downloader.resumeDownload(
+            variant = variant,
+            onCompleted = { result ->
+                onModelDownloadCompleted(variant, result)
+            }
+        )
+    }
+
+    private suspend fun onModelDownloadCompleted(
+        variant: ModelVariant,
+        result: ModelImportResult
+    ) {
+        when (result) {
+            is ModelImportResult.Success -> {
+                val refreshed = withContext(ioDispatcher) {
+                    repository.getAllModelStorageInfo()
+                }
+                _uiState.update { state ->
+                    val downloadedName = result.info.fileName ?: variant.displayName
+                    state.copy(
+                        modelStorageInfo = refreshed,
+                        missingModelError = state.missingModelError?.takeIf { it.variant != variant },
+                        lastImportMessage = "Downloaded $downloadedName (${variant.displayName})"
+                    )
+                }
+            }
+            is ModelImportResult.Failure -> {
+                _uiState.update { state ->
+                    state.copy(lastImportMessage = "Download failed: ${result.reason}")
+                }
+            }
+        }
     }
 
     fun cancelModelDownload(variant: ModelVariant) {

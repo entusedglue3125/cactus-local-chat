@@ -46,6 +46,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -77,6 +78,8 @@ import com.cactus.localchat.model.ChatMessage
 import com.cactus.localchat.model.MessageRole
 import com.cactus.localchat.model.MirageOcrResult
 import com.cactus.localchat.model.MissingModelError
+import com.cactus.localchat.model.ModelDownloadProgress
+import com.cactus.localchat.model.ModelDownloadStatus
 import com.cactus.localchat.model.ThermalBatteryState
 import com.cactus.localchat.ui.components.CactusMarkdownText
 import com.cactus.localchat.ui.state.ChatUiState
@@ -154,6 +157,17 @@ fun ChatScreen(
                     error = error,
                     onOpenModelManager = onOpenModelManager,
                     onDismiss = onDismissMissingModelError,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+
+            val activeDownload = uiState.downloadProgress.values.firstOrNull {
+                it.status == ModelDownloadStatus.DOWNLOADING || it.status == ModelDownloadStatus.PAUSED
+            }
+            if (activeDownload != null) {
+                BackgroundDownloadBanner(
+                    progress = activeDownload,
+                    onOpenModelManager = onOpenModelManager,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
@@ -415,6 +429,77 @@ private fun CoolingDownBanner(
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = CactusColors.OnBackground,
                     ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BackgroundDownloadBanner(
+    progress: ModelDownloadProgress,
+    onOpenModelManager: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isPaused = progress.status == ModelDownloadStatus.PAUSED
+    val pct = progress.progressFraction?.let { "${(it * 100f).toInt().coerceIn(0, 100)}%" }
+    val subtitle = when {
+        isPaused -> "Paused (${pct ?: "saved"}) • Tap to resume"
+        pct != null -> "Downloading in background ($pct) • Tap to view"
+        else -> "Downloading in background • Tap to view"
+    }
+
+    Surface(
+        onClick = onOpenModelManager,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("chat_background_download_banner"),
+        shape = RoundedCornerShape(12.dp),
+        color = CactusColors.Surface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isPaused) CactusColors.WarningAmber.copy(alpha = 0.45f) else CactusColors.Primary.copy(alpha = 0.35f),
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = progress.fileName ?: progress.variant.displayName,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        color = if (isPaused) CactusColors.WarningAmber else CactusColors.Primary,
+                    ),
+                )
+            }
+            val fraction = progress.progressFraction
+            if (fraction != null) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    color = if (isPaused) CactusColors.WarningAmber else CactusColors.Primary,
+                    trackColor = CactusColors.SurfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(
+                    color = CactusColors.Primary,
+                    trackColor = CactusColors.SurfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }

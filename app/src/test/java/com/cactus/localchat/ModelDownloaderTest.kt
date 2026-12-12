@@ -18,6 +18,7 @@ import com.cactus.localchat.data.HttpsUrlConnectionTransport
 import com.cactus.localchat.data.ModelDownloader
 import com.cactus.localchat.data.ModelHttpTransport
 import com.cactus.localchat.data.OpenedHttpDownload
+import com.cactus.localchat.model.ModelDownloadProgress
 import com.cactus.localchat.model.ModelDownloadStatus
 import com.cactus.localchat.model.ModelImportResult
 import com.cactus.localchat.model.ModelVariant
@@ -49,6 +50,7 @@ import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -318,5 +320,185 @@ class ModelDownloaderTest {
         assertEquals(ModelVariant.MIRAGE, startedVariant)
         assertEquals("https://huggingface.co/Cactus-Compute/mirage/resolve/main/mirage.cact", startedUrl)
         assertEquals("mirage.cact", startedFileName)
+    }
+
+    @Test
+    fun backgroundDownloadSignalsForegroundLifecycleAndSupportsHttpRangePauseResume() =
+        runTest(mainDispatcherRule.dispatcher) {
+            val lifecycleOwner = TestLifecycleOwner(
+                initialState = Lifecycle.State.STARTED,
+                coroutineDispatcher = UnconfinedTestDispatcher(testScheduler)
+            )
+            val guard = ThermalBatteryGuard(FakeThermalTelemetrySource()).apply { start() }
+            val repo = CactusInferenceRepository(
+                context = context,
+                engine = FakeCactusEngineBridge(),
+                processLifecycle = lifecycleOwner.lifecycle,
+                scope = backgroundScope,
+                ioDispatcher = Dispatchers.IO
+            )
+
+            val fullPayload = "0123456789ABCDEF-resumed-payload".toByteArray()
+            val firstChunk = fullPayload.copyOfRange(0, 12)
+            val firstChunkWrittenLatch = CountDownLatch(1)
+            val recordedRangeStarts = CopyOnWriteArrayList<Long>()
+            val bgSignals = CopyOnWriteArrayList<Boolean>()
+
+            val firstStream = object : InputStream() {
+                private var sentFirst = false
+                override fun read(): Int = -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (!sentFirst) {
+                        sentFirst = true
+                        firstChunk.copyInto(b, destinationOffset = off)
+                        return firstChunk.size
+                    }
+                    firstChunkWrittenLatch.countDown()
+                    Thread.sleep(50L)
+                    return 0
+                }
+            }
+
+            val transport = object : ModelHttpTransport {
+                override fun openDownload(url: String, acceptHeader: String): OpenedHttpDownload {
+                    recordedRangeStarts.add(0L)
+                    return OpenedHttpDownload(
+                        contentLength = fullPayload.size.toLong(),
+                        suggestedFileName = "gemma-4-e2b-it-hybrid-Q4_K_M.gguf",
+                        stream = firstStream,
+                        closeAction = {}
+                    )
+                }
+
+                override fun openResumableDownload(
+                    url: String,
+                    startByte: Long,
+                    acceptHeader: String
+                ): OpenedHttpDownload {
+                    recordedRangeStarts.add(startByte)
+                    val remaining = fullPayload.copyOfRange(startByte.toInt(), fullPayload.size)
+                    return OpenedHttpDownload(
+                        contentLength = remaining.size.toLong(),
+                        suggestedFileName = "gemma-4-e2b-it-hybrid-Q4_K_M.gguf",
+                        stream = ByteArrayInputStream(remaining),
+                        closeAction = {},
+                        isPartialContent = true,
+                        totalContentLength = fullPayload.size.toLong()
+                    )
+                }
+            }
+
+            val downloader = ModelDownloader(
+                repository = repo,
+                thermalGuard = guard,
+                transport = transport,
+                scope = backgroundScope,
+                ioDispatcher = Dispatchers.IO,
+                onBackgroundDownloadActive = { active -> bgSignals.add(active) }
+            )
+
+            val modelUrl = "https://huggingface.co/Cactus-Compute/gemma-4-e2b-it-hybrid-GGUF/resolve/main/gemma-4-e2b-it-hybrid-Q4_K_M.gguf"
+            downloader.startDownload(
+                variant = ModelVariant.GEMMA_4_E2B,
+                url = modelUrl,
+                preferredFileName = "gemma-4-e2b-it-hybrid-Q4_K_M.gguf"
+            )
+
+            val pauseDeadline = System.currentTimeMillis() + 2_000L
+            while (!firstChunkWrittenLatch.await(10, TimeUnit.MILLISECONDS)) {
+                runCurrent()
+                if (System.currentTimeMillis() >= pauseDeadline) {
+                    org.junit.Assert.fail("First chunk was not written before pause")
+                }
+            }
+
+            downloader.pauseDownload(ModelVariant.GEMMA_4_E2B)
+            advanceUntilIdle()
+
+            val pausedState = downloader.progress.value[ModelVariant.GEMMA_4_E2B]!!
+            assertEquals(ModelDownloadStatus.PAUSED, pausedState.status)
+            assertEquals(12L, pausedState.bytesDownloaded)
+            assertEquals(modelUrl, pausedState.downloadUrl)
+            assertTrue(
+                "Partial .part file must remain on disk while paused",
+                File(repo.partialDownloadDirFor(ModelVariant.GEMMA_4_E2B), "gemma-4-e2b-it-hybrid-Q4_K_M.gguf.part").length() == 12L
+            )
+
+            assertTrue(downloader.resumeDownload(ModelVariant.GEMMA_4_E2B))
+            val resumeDeadline = System.currentTimeMillis() + 3_000L
+            while ((downloader.progress.value[ModelVariant.GEMMA_4_E2B]?.status != ModelDownloadStatus.COMPLETED ||
+                    bgSignals.lastOrNull() != false) &&
+                System.currentTimeMillis() < resumeDeadline
+            ) {
+                runCurrent()
+                Thread.sleep(10L)
+            }
+            advanceUntilIdle()
+
+            assertEquals(listOf(0L, 12L), recordedRangeStarts)
+            assertTrue("Expected foreground active signals true/false", bgSignals.contains(true) && bgSignals.last() == false)
+            val info = repo.getModelStorageInfo(ModelVariant.GEMMA_4_E2B)
+            assertTrue(info.isInstalled)
+            assertEquals(fullPayload.size.toLong(), info.sizeBytes)
+            assertEquals(sha256(fullPayload), info.sha256)
+            guard.stop()
+        }
+
+    @Test
+    fun modelManagerShowsPauseAndResumeControlsForBackgroundDownloads() {
+        var pausedVariant: ModelVariant? = null
+        var resumedVariant: ModelVariant? = null
+        val progressState = androidx.compose.runtime.mutableStateOf(
+            mapOf(
+                ModelVariant.GEMMA_4_E2B to ModelDownloadProgress(
+                    variant = ModelVariant.GEMMA_4_E2B,
+                    status = ModelDownloadStatus.DOWNLOADING,
+                    fileName = "gemma-4-e2b.gguf",
+                    downloadUrl = "https://huggingface.co/example/gemma-4-e2b.gguf",
+                    bytesDownloaded = 512L * 1024L * 1024L,
+                    totalBytes = 1024L * 1024L * 1024L
+                )
+            )
+        )
+
+        composeRule.setContent {
+            CactusTheme {
+                ModelManagerScreen(
+                    uiState = ChatUiState(downloadProgress = progressState.value),
+                    onNavigateBack = {},
+                    onImportModel = {},
+                    onSelectModel = {},
+                    onUpdateTemperature = {},
+                    onUpdateContextWindow = {},
+                    onUpdateCpuThreads = {},
+                    onSetAutoUnloadOnBackground = {},
+                    onSetThermalAutoThrottling = {},
+                    onPauseModelDownload = { pausedVariant = it },
+                    onResumeModelDownload = { resumedVariant = it }
+                )
+            }
+        }
+
+        composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("pause_download_gemma-4-e2b"))
+        composeRule.onNodeWithTag("download_bg_hint_gemma-4-e2b").assertIsDisplayed()
+        composeRule.onNodeWithTag("pause_download_gemma-4-e2b").assertIsDisplayed().performClick()
+        assertEquals(ModelVariant.GEMMA_4_E2B, pausedVariant)
+
+        composeRule.runOnUiThread {
+            progressState.value = mapOf(
+                ModelVariant.GEMMA_4_E2B to ModelDownloadProgress(
+                    variant = ModelVariant.GEMMA_4_E2B,
+                    status = ModelDownloadStatus.PAUSED,
+                    fileName = "gemma-4-e2b.gguf",
+                    downloadUrl = "https://huggingface.co/example/gemma-4-e2b.gguf",
+                    bytesDownloaded = 512L * 1024L * 1024L,
+                    totalBytes = 1024L * 1024L * 1024L
+                )
+            )
+        }
+
+        composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("resume_download_gemma-4-e2b"))
+        composeRule.onNodeWithTag("resume_download_gemma-4-e2b").assertIsDisplayed().performClick()
+        assertEquals(ModelVariant.GEMMA_4_E2B, resumedVariant)
     }
 }

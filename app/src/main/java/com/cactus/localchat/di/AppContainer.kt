@@ -7,6 +7,7 @@ import com.cactus.localchat.data.CactusInferenceRepository
 import com.cactus.localchat.data.LocalModelAutoUpdater
 import com.cactus.localchat.data.ModelDownloader
 import com.cactus.localchat.jni.CactusJNI
+import com.cactus.localchat.service.ModelDownloadService
 import com.cactus.localchat.thermal.ThermalBatteryGuard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,12 +41,20 @@ class AppContainer(context: Context) {
         repository = inferenceRepository,
         thermalGuard = thermalBatteryGuard,
         scope = applicationScope,
-        ioDispatcher = Dispatchers.IO
+        ioDispatcher = Dispatchers.IO,
+        onBackgroundDownloadActive = { active ->
+            if (active) {
+                ModelDownloadService.start(appContext)
+            }
+        }
     )
 
     val appSelfUpdater: AppSelfUpdater = AppSelfUpdater(
         context = appContext,
         scope = applicationScope,
-        ioDispatcher = Dispatchers.IO
+        ioDispatcher = Dispatchers.IO,
+        onDownloadStarted = {
+            ModelDownloadService.start(appContext)
+        }
     )
 }

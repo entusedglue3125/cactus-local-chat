@@ -355,7 +355,8 @@ class LocalModelAutoUpdaterTest {
 
             vm.onModelManagerOpened()
             val deadline = System.currentTimeMillis() + 3_000L
-            while (vm.uiState.value.autoUpdateState.status != AutoUpdateStatus.UPDATED &&
+            while ((vm.uiState.value.autoUpdateState.status != AutoUpdateStatus.UPDATED ||
+                    vm.uiState.value.modelStorageInfo.firstOrNull { it.variant == ModelVariant.GEMMA_4_E4B }?.isInstalled != true) &&
                 System.currentTimeMillis() < deadline
             ) {
                 runCurrent()

@@ -1,10 +1,14 @@
 package com.cactus.localchat
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -125,6 +129,22 @@ private fun CactusLocalChatHost(
         }
     }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
+
+    fun ensureNotificationPermissionForBackgroundDownloads() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     when (currentDestination) {
         AppDestination.CHAT -> {
             ChatScreen(
@@ -145,7 +165,10 @@ private fun CactusLocalChatHost(
                 onClearAttachment = viewModel::clearAttachment,
                 onSendMessage = viewModel::sendMessage,
                 onStopGeneration = viewModel::stopGeneration,
-                onInstallAppUpdate = viewModel::installAppUpdate,
+                onInstallAppUpdate = {
+                    ensureNotificationPermissionForBackgroundDownloads()
+                    viewModel.installAppUpdate()
+                },
                 onDismissAppUpdateBanner = viewModel::dismissAppUpdateBanner,
             )
         }
@@ -169,10 +192,21 @@ private fun CactusLocalChatHost(
                 onSetAutoUpdateEnabled = viewModel::setAutoUpdateEnabled,
                 onSetPeriodicAutoUpdateEnabled = viewModel::setPeriodicAutoUpdateEnabled,
                 onCheckForUpdatesNow = viewModel::checkForModelUpdatesNow,
-                onStartModelDownload = viewModel::startModelDownload,
+                onStartModelDownload = { variant, url, preferredName ->
+                    ensureNotificationPermissionForBackgroundDownloads()
+                    viewModel.startModelDownload(variant, url, preferredName)
+                },
+                onPauseModelDownload = viewModel::pauseModelDownload,
+                onResumeModelDownload = { variant ->
+                    ensureNotificationPermissionForBackgroundDownloads()
+                    viewModel.resumeModelDownload(variant)
+                },
                 onCancelModelDownload = viewModel::cancelModelDownload,
                 onCheckForAppUpdate = { viewModel.checkForAppUpdate(force = true) },
-                onInstallAppUpdate = viewModel::installAppUpdate,
+                onInstallAppUpdate = {
+                    ensureNotificationPermissionForBackgroundDownloads()
+                    viewModel.installAppUpdate()
+                },
                 onCancelAppUpdate = viewModel::cancelAppUpdateDownload,
                 onClearImportMessage = viewModel::clearImportMessage,
             )

@@ -97,6 +97,8 @@ fun ModelManagerScreen(
     onSetPeriodicAutoUpdateEnabled: (Boolean) -> Unit = {},
     onCheckForUpdatesNow: () -> Unit = {},
     onStartModelDownload: (ModelVariant, String, String?) -> Unit = { _, _, _ -> },
+    onPauseModelDownload: (ModelVariant) -> Unit = {},
+    onResumeModelDownload: (ModelVariant) -> Unit = {},
     onCancelModelDownload: (ModelVariant) -> Unit = {},
     onCheckForAppUpdate: () -> Unit = {},
     onInstallAppUpdate: () -> Unit = {},
@@ -208,6 +210,8 @@ fun ModelManagerScreen(
                     onStartDownload = { url, fileName ->
                         onStartModelDownload(variant, url, fileName)
                     },
+                    onPauseDownload = { onPauseModelDownload(variant) },
+                    onResumeDownload = { onResumeModelDownload(variant) },
                     onCancelDownload = { onCancelModelDownload(variant) },
                 )
             }
@@ -740,6 +744,8 @@ private fun ModelCard(
     onImportClick: () -> Unit,
     onSelectClick: () -> Unit,
     onStartDownload: (url: String, preferredFileName: String?) -> Unit,
+    onPauseDownload: () -> Unit,
+    onResumeDownload: () -> Unit,
     onCancelDownload: () -> Unit,
 ) {
     val isInstalled = storageInfo?.isInstalled == true
@@ -757,7 +763,8 @@ private fun ModelCard(
     var downloadUrl by rememberSaveable(variant.id) { mutableStateOf(defaultPreset?.url ?: "") }
     var selectedFileName by rememberSaveable(variant.id) { mutableStateOf(defaultPreset?.fileName ?: "") }
     val isDownloading = downloadProgress?.status == ModelDownloadStatus.DOWNLOADING
-    val panelVisible = showDownloadPanel || isDownloading || downloadProgress?.status == ModelDownloadStatus.ERROR
+    val isPaused = downloadProgress?.status == ModelDownloadStatus.PAUSED
+    val panelVisible = showDownloadPanel || isDownloading || isPaused || downloadProgress?.status == ModelDownloadStatus.ERROR
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -976,7 +983,7 @@ private fun ModelCard(
                                 downloadUrl = next
                                 selectedFileName = ""
                             },
-                            enabled = !isDownloading,
+                            enabled = !isDownloading && !isPaused,
                             label = { Text("HTTPS Model URL") },
                             singleLine = true,
                             textStyle = MaterialTheme.typography.bodySmall.copy(
@@ -995,12 +1002,12 @@ private fun ModelCard(
                                 .testTag("download_url_input_${variant.id}"),
                         )
 
-                        if (isDownloading) {
-                            val fraction = downloadProgress.progressFraction
+                        if (isDownloading || isPaused) {
+                            val fraction = downloadProgress?.progressFraction
                             if (fraction != null) {
                                 LinearProgressIndicator(
                                     progress = { fraction },
-                                    color = CactusColors.Primary,
+                                    color = if (isPaused) CactusColors.WarningAmber else CactusColors.Primary,
                                     trackColor = CactusColors.Surface,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1008,7 +1015,7 @@ private fun ModelCard(
                                 )
                             } else {
                                 LinearProgressIndicator(
-                                    color = CactusColors.Primary,
+                                    color = if (isPaused) CactusColors.WarningAmber else CactusColors.Primary,
                                     trackColor = CactusColors.Surface,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1016,10 +1023,11 @@ private fun ModelCard(
                                 )
                             }
 
-                            val progressLabel = if (downloadProgress.totalBytes > 0L) {
-                                "${formatBytes(downloadProgress.bytesDownloaded)} / ${formatBytes(downloadProgress.totalBytes)}"
+                            val progressLabel = if ((downloadProgress?.totalBytes ?: -1L) > 0L) {
+                                val pct = ((downloadProgress!!.progressFraction ?: 0f) * 100f).roundToInt()
+                                "${formatBytes(downloadProgress.bytesDownloaded)} / ${formatBytes(downloadProgress.totalBytes)} ($pct%)"
                             } else {
-                                "${formatBytes(downloadProgress.bytesDownloaded)} downloaded"
+                                "${formatBytes(downloadProgress?.bytesDownloaded ?: 0L)} downloaded"
                             }
                             Text(
                                 text = progressLabel,
@@ -1027,6 +1035,17 @@ private fun ModelCard(
                                     fontFamily = FontFamily.Monospace,
                                 ),
                                 modifier = Modifier.testTag("download_bytes_${variant.id}"),
+                            )
+                            Text(
+                                text = if (isPaused) {
+                                    "Paused — partial file saved for resume"
+                                } else {
+                                    "Background download active — safe to switch apps or lock screen"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (isPaused) CactusColors.WarningAmber else CactusColors.OnSurfaceVariant,
+                                ),
+                                modifier = Modifier.testTag("download_bg_hint_${variant.id}"),
                             )
                         }
 
@@ -1042,32 +1061,61 @@ private fun ModelCard(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            if (isDownloading) {
-                                OutlinedButton(
-                                    onClick = onCancelDownload,
-                                    modifier = Modifier.testTag("cancel_download_${variant.id}"),
-                                ) {
-                                    Text("Cancel")
+                            when {
+                                isDownloading -> {
+                                    OutlinedButton(
+                                        onClick = onPauseDownload,
+                                        modifier = Modifier.testTag("pause_download_${variant.id}"),
+                                    ) {
+                                        Text("Pause")
+                                    }
+                                    OutlinedButton(
+                                        onClick = onCancelDownload,
+                                        modifier = Modifier.testTag("cancel_download_${variant.id}"),
+                                    ) {
+                                        Text("Cancel")
+                                    }
                                 }
-                            } else {
-                                Button(
-                                    onClick = {
-                                        onStartDownload(
-                                            downloadUrl.trim(),
-                                            selectedFileName.takeIf { it.isNotBlank() }
-                                        )
-                                    },
-                                    enabled = downloadUrl.isNotBlank(),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = CactusColors.PrimaryContainer,
-                                        contentColor = CactusColors.Primary,
-                                    ),
-                                    modifier = Modifier.testTag("start_download_${variant.id}"),
-                                ) {
-                                    Text("Start Download")
+                                isPaused -> {
+                                    OutlinedButton(
+                                        onClick = onCancelDownload,
+                                        modifier = Modifier.testTag("cancel_download_${variant.id}"),
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                    Button(
+                                        onClick = onResumeDownload,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = CactusColors.PrimaryContainer,
+                                            contentColor = CactusColors.Primary,
+                                        ),
+                                        modifier = Modifier.testTag("resume_download_${variant.id}"),
+                                    ) {
+                                        Text("Resume")
+                                    }
+                                }
+                                else -> {
+                                    val canResumePartial = (downloadProgress?.bytesDownloaded ?: 0L) > 0L &&
+                                        !downloadProgress?.downloadUrl.isNullOrBlank()
+                                    Button(
+                                        onClick = {
+                                            onStartDownload(
+                                                downloadUrl.trim(),
+                                                selectedFileName.takeIf { it.isNotBlank() }
+                                            )
+                                        },
+                                        enabled = downloadUrl.isNotBlank(),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = CactusColors.PrimaryContainer,
+                                            contentColor = CactusColors.Primary,
+                                        ),
+                                        modifier = Modifier.testTag("start_download_${variant.id}"),
+                                    ) {
+                                        Text(if (canResumePartial && downloadProgress?.status == ModelDownloadStatus.ERROR) "Resume Download" else "Start Download")
+                                    }
                                 }
                             }
                         }
