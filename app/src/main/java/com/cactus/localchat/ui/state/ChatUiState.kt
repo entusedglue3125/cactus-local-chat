@@ -1,5 +1,6 @@
 package com.cactus.localchat.ui.state
 
+import com.cactus.localchat.model.AppUpdateState
 import com.cactus.localchat.model.AutoUpdateConfig
 import com.cactus.localchat.model.AutoUpdateState
 import com.cactus.localchat.model.ChatMessage
@@ -28,5 +29,7 @@ data class ChatUiState(
     val lastImportMessage: String? = null,
     val autoUpdateConfig: AutoUpdateConfig = AutoUpdateConfig(),
     val autoUpdateState: AutoUpdateState = AutoUpdateState(),
-    val downloadProgress: Map<ModelVariant, ModelDownloadProgress> = emptyMap()
+    val downloadProgress: Map<ModelVariant, ModelDownloadProgress> = emptyMap(),
+    val appUpdateState: AppUpdateState = AppUpdateState(),
+    val appUpdateBannerDismissed: Boolean = false
 )

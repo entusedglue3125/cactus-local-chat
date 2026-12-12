@@ -33,7 +33,10 @@ data class OpenedHttpDownload(
 )
 
 interface ModelHttpTransport {
-    fun openDownload(url: String): OpenedHttpDownload
+    fun openDownload(
+        url: String,
+        acceptHeader: String = "application/octet-stream, */*"
+    ): OpenedHttpDownload
 }
 
 /**
@@ -42,7 +45,10 @@ interface ModelHttpTransport {
  * without introducing third-party networking libraries.
  */
 class HttpsUrlConnectionTransport : ModelHttpTransport {
-    override fun openDownload(url: String): OpenedHttpDownload {
+    override fun openDownload(
+        url: String,
+        acceptHeader: String
+    ): OpenedHttpDownload {
         var currentUrl = parseHttpsUrl(url)
         var redirectsRemaining = MAX_REDIRECTS
 
@@ -54,7 +60,7 @@ class HttpsUrlConnectionTransport : ModelHttpTransport {
             connection.connectTimeout = CONNECT_TIMEOUT_MS
             connection.readTimeout = READ_TIMEOUT_MS
             connection.setRequestProperty("User-Agent", USER_AGENT)
-            connection.setRequestProperty("Accept", "application/octet-stream, */*")
+            connection.setRequestProperty("Accept", acceptHeader)
 
             val statusCode: Int
             try {

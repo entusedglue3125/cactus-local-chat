@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
                         thermalGuard = container.thermalBatteryGuard,
                         autoUpdater = container.localModelAutoUpdater,
                         modelDownloader = container.modelDownloader,
+                        appSelfUpdater = container.appSelfUpdater,
                     ),
                 )
                 CactusLocalChatHost(viewModel = viewModel)
@@ -144,6 +145,8 @@ private fun CactusLocalChatHost(
                 onClearAttachment = viewModel::clearAttachment,
                 onSendMessage = viewModel::sendMessage,
                 onStopGeneration = viewModel::stopGeneration,
+                onInstallAppUpdate = viewModel::installAppUpdate,
+                onDismissAppUpdateBanner = viewModel::dismissAppUpdateBanner,
             )
         }
 
@@ -168,6 +171,9 @@ private fun CactusLocalChatHost(
                 onCheckForUpdatesNow = viewModel::checkForModelUpdatesNow,
                 onStartModelDownload = viewModel::startModelDownload,
                 onCancelModelDownload = viewModel::cancelModelDownload,
+                onCheckForAppUpdate = { viewModel.checkForAppUpdate(force = true) },
+                onInstallAppUpdate = viewModel::installAppUpdate,
+                onCancelAppUpdate = viewModel::cancelAppUpdateDownload,
                 onClearImportMessage = viewModel::clearImportMessage,
             )
         }

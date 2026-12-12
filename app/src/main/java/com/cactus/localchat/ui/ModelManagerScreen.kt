@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,6 +63,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.cactus.localchat.data.ModelDownloader
+import com.cactus.localchat.model.AppUpdateState
+import com.cactus.localchat.model.AppUpdateStatus
 import com.cactus.localchat.model.AutoUpdateConfig
 import com.cactus.localchat.model.AutoUpdateState
 import com.cactus.localchat.model.AutoUpdateStatus
@@ -95,6 +98,9 @@ fun ModelManagerScreen(
     onCheckForUpdatesNow: () -> Unit = {},
     onStartModelDownload: (ModelVariant, String, String?) -> Unit = { _, _, _ -> },
     onCancelModelDownload: (ModelVariant) -> Unit = {},
+    onCheckForAppUpdate: () -> Unit = {},
+    onInstallAppUpdate: () -> Unit = {},
+    onCancelAppUpdate: () -> Unit = {},
     onClearImportMessage: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -324,6 +330,216 @@ fun ModelManagerScreen(
                     onSetPeriodicAutoUpdateEnabled = onSetPeriodicAutoUpdateEnabled,
                     onCheckForUpdatesNow = onCheckForUpdatesNow,
                 )
+            }
+
+            item(key = "app_update_header") {
+                Spacer(modifier = Modifier.height(4.dp))
+                SectionHeader(
+                    title = "App Updates",
+                    subtitle = "Check GitHub Releases and install newer APK builds directly inside the app.",
+                )
+            }
+
+            item(key = "app_update_card") {
+                AppSelfUpdateCard(
+                    appUpdateState = uiState.appUpdateState,
+                    onCheckForAppUpdate = onCheckForAppUpdate,
+                    onInstallAppUpdate = onInstallAppUpdate,
+                    onCancelAppUpdate = onCancelAppUpdate,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppSelfUpdateCard(
+    appUpdateState: AppUpdateState,
+    onCheckForAppUpdate: () -> Unit,
+    onInstallAppUpdate: () -> Unit,
+    onCancelAppUpdate: () -> Unit,
+) {
+    val statusLabel = when (appUpdateState.status) {
+        AppUpdateStatus.IDLE -> "Idle"
+        AppUpdateStatus.CHECKING -> "Checking"
+        AppUpdateStatus.UP_TO_DATE -> "Up to Date"
+        AppUpdateStatus.UPDATE_AVAILABLE -> "Update Available"
+        AppUpdateStatus.DOWNLOADING -> "Downloading"
+        AppUpdateStatus.READY_TO_INSTALL -> "Ready"
+        AppUpdateStatus.PERMISSION_REQUIRED -> "Permission Needed"
+        AppUpdateStatus.ERROR -> "Error"
+    }
+    val statusColor = when (appUpdateState.status) {
+        AppUpdateStatus.UP_TO_DATE, AppUpdateStatus.READY_TO_INSTALL -> CactusColors.StatusInstalled
+        AppUpdateStatus.UPDATE_AVAILABLE, AppUpdateStatus.PERMISSION_REQUIRED -> CactusColors.WarningAmber
+        AppUpdateStatus.ERROR -> CactusColors.SevereRed
+        else -> CactusColors.OnSurfaceVariant
+    }
+    val statusContainer = when (appUpdateState.status) {
+        AppUpdateStatus.UP_TO_DATE, AppUpdateStatus.READY_TO_INSTALL -> CactusColors.StatusInstalledContainer
+        AppUpdateStatus.UPDATE_AVAILABLE, AppUpdateStatus.PERMISSION_REQUIRED -> CactusColors.WarningContainer
+        AppUpdateStatus.ERROR -> CactusColors.SevereContainer
+        else -> CactusColors.SurfaceVariant
+    }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = CactusColors.Surface,
+        border = BorderStroke(1.dp, CactusColors.Outline),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("app_self_update_card"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Installed: v${appUpdateState.currentVersion}",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.testTag("app_current_version"),
+                    )
+                    appUpdateState.latestVersion?.let { latest ->
+                        Text(
+                            text = "Latest release: v$latest",
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                            ),
+                            modifier = Modifier.testTag("app_latest_version"),
+                        )
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = statusContainer,
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f)),
+                ) {
+                    Text(
+                        text = statusLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(color = statusColor),
+                        modifier = Modifier
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .testTag("app_update_status"),
+                    )
+                }
+            }
+
+            appUpdateState.message?.let { msg ->
+                Text(
+                    text = msg,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        color = CactusColors.OnBackground,
+                    ),
+                    modifier = Modifier.testTag("app_update_message"),
+                )
+            }
+
+            appUpdateState.releaseNotes?.takeIf { it.isNotBlank() }?.let { notes ->
+                Text(
+                    text = notes,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            if (appUpdateState.status == AppUpdateStatus.DOWNLOADING) {
+                val fraction = appUpdateState.progressFraction
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        color = CactusColors.Primary,
+                        trackColor = CactusColors.SurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("app_update_progress"),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        color = CactusColors.Primary,
+                        trackColor = CactusColors.SurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("app_update_progress"),
+                    )
+                }
+                val bytesText = if (appUpdateState.apkSizeBytes > 0L) {
+                    "${formatBytes(appUpdateState.bytesDownloaded)} / ${formatBytes(appUpdateState.apkSizeBytes)}"
+                } else {
+                    "${formatBytes(appUpdateState.bytesDownloaded)} downloaded"
+                }
+                Text(
+                    text = bytesText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (appUpdateState.status == AppUpdateStatus.DOWNLOADING) {
+                    OutlinedButton(
+                        onClick = onCancelAppUpdate,
+                        modifier = Modifier.testTag("cancel_app_update_button"),
+                    ) {
+                        Text("Cancel")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onCheckForAppUpdate,
+                        enabled = appUpdateState.status != AppUpdateStatus.CHECKING,
+                        modifier = Modifier.testTag("check_app_update_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Check Update")
+                    }
+
+                    if (appUpdateState.status == AppUpdateStatus.UPDATE_AVAILABLE ||
+                        appUpdateState.status == AppUpdateStatus.READY_TO_INSTALL ||
+                        appUpdateState.status == AppUpdateStatus.PERMISSION_REQUIRED
+                    ) {
+                        Button(
+                            onClick = onInstallAppUpdate,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = CactusColors.PrimaryContainer,
+                                contentColor = CactusColors.Primary,
+                            ),
+                            modifier = Modifier.testTag("install_app_update_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.SystemUpdate,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                if (appUpdateState.status == AppUpdateStatus.READY_TO_INSTALL ||
+                                    appUpdateState.status == AppUpdateStatus.PERMISSION_REQUIRED
+                                ) {
+                                    "Install Update"
+                                } else {
+                                    "Download & Install"
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
     }

@@ -70,6 +70,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import com.cactus.localchat.model.AppUpdateState
+import com.cactus.localchat.model.AppUpdateStatus
 import com.cactus.localchat.model.ChatMessage
 import com.cactus.localchat.model.MessageRole
 import com.cactus.localchat.model.MirageOcrResult
@@ -93,6 +95,8 @@ fun ChatScreen(
     onClearAttachment: () -> Unit,
     onSendMessage: (String) -> Unit,
     onStopGeneration: () -> Unit,
+    onInstallAppUpdate: () -> Unit = {},
+    onDismissAppUpdateBanner: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var draftText by rememberSaveable { mutableStateOf("") }
@@ -127,6 +131,19 @@ fun ChatScreen(
             uiState.thermalState.statusBannerMessage?.let { bannerMessage ->
                 CoolingDownBanner(
                     message = bannerMessage,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+
+            if (!uiState.appUpdateBannerDismissed &&
+                (uiState.appUpdateState.status == AppUpdateStatus.UPDATE_AVAILABLE ||
+                    uiState.appUpdateState.status == AppUpdateStatus.READY_TO_INSTALL ||
+                    uiState.appUpdateState.status == AppUpdateStatus.PERMISSION_REQUIRED)
+            ) {
+                AppUpdateAvailableBanner(
+                    appUpdateState = uiState.appUpdateState,
+                    onInstallClick = onInstallAppUpdate,
+                    onDismiss = onDismissAppUpdateBanner,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
@@ -395,6 +412,67 @@ private fun CoolingDownBanner(
                     style = MaterialTheme.typography.bodySmall.copy(
                         color = CactusColors.OnBackground,
                     ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateAvailableBanner(
+    appUpdateState: AppUpdateState,
+    onInstallClick: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("app_update_banner"),
+        shape = RoundedCornerShape(14.dp),
+        color = CactusColors.Surface,
+        border = BorderStroke(1.dp, CactusColors.Primary.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "App update available: v${appUpdateState.latestVersion ?: "latest"}",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                appUpdateState.message?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            TextButton(onClick = onDismiss) {
+                Text("Dismiss", color = CactusColors.OnSurfaceVariant)
+            }
+            Button(
+                onClick = onInstallClick,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CactusColors.PrimaryContainer,
+                    contentColor = CactusColors.Primary,
+                ),
+                modifier = Modifier.testTag("banner_install_update_button"),
+            ) {
+                Text(
+                    if (appUpdateState.status == AppUpdateStatus.READY_TO_INSTALL ||
+                        appUpdateState.status == AppUpdateStatus.PERMISSION_REQUIRED
+                    ) {
+                        "Install"
+                    } else {
+                        "Update"
+                    }
                 )
             }
         }

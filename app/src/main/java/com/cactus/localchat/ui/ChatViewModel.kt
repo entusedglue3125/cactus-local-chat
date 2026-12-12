@@ -4,11 +4,13 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.cactus.localchat.data.AppSelfUpdater
 import com.cactus.localchat.data.CactusInferenceRepository
 import com.cactus.localchat.data.LocalModelAutoUpdater
 import com.cactus.localchat.data.MissingModelException
 import com.cactus.localchat.data.ModelDownloader
 import com.cactus.localchat.data.NativeUnavailableException
+import com.cactus.localchat.model.AppUpdateState
 import com.cactus.localchat.model.ChatMessage
 import com.cactus.localchat.model.MessageRole
 import com.cactus.localchat.model.MissingModelError
@@ -36,7 +38,8 @@ class ChatViewModel(
     private val thermalGuard: ThermalBatteryGuard,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val autoUpdater: LocalModelAutoUpdater? = null,
-    private val modelDownloader: ModelDownloader? = null
+    private val modelDownloader: ModelDownloader? = null,
+    private val appSelfUpdater: AppSelfUpdater? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -44,7 +47,8 @@ class ChatViewModel(
             thermalState = thermalGuard.state.value,
             autoUpdateConfig = autoUpdater?.config?.value ?: com.cactus.localchat.model.AutoUpdateConfig(),
             autoUpdateState = autoUpdater?.state?.value ?: com.cactus.localchat.model.AutoUpdateState(),
-            downloadProgress = modelDownloader?.progress?.value ?: emptyMap()
+            downloadProgress = modelDownloader?.progress?.value ?: emptyMap(),
+            appUpdateState = appSelfUpdater?.state?.value ?: AppUpdateState()
         )
     )
     val uiState: StateFlow<ChatUiState> = _uiState.asStateFlow()
@@ -57,7 +61,17 @@ class ChatViewModel(
         observeThermalState()
         observeAutoUpdater()
         observeModelDownloader()
+        observeAppSelfUpdater()
         refreshModelStorageInfo()
+    }
+
+    private fun observeAppSelfUpdater() {
+        val updater = appSelfUpdater ?: return
+        viewModelScope.launch {
+            updater.state.collect { appUpd ->
+                _uiState.update { it.copy(appUpdateState = appUpd) }
+            }
+        }
     }
 
     private fun observeModelDownloader() {
@@ -157,6 +171,9 @@ class ChatViewModel(
         thermalGuard.refreshMemorySnapshot()
         viewModelScope.launch {
             autoUpdater?.checkOnLaunchOrSettings()
+        }
+        viewModelScope.launch {
+            appSelfUpdater?.checkForUpdate(force = false)
         }
         val thermal = thermalGuard.state.value
         if (thermal.shouldPauseGeneration || thermal.shouldUnloadModels) {
@@ -597,6 +614,9 @@ class ChatViewModel(
         viewModelScope.launch {
             autoUpdater?.checkOnLaunchOrSettings()
         }
+        viewModelScope.launch {
+            appSelfUpdater?.checkForUpdate(force = false)
+        }
     }
 
     fun setWatchFolder(treeUri: Uri) {
@@ -668,6 +688,25 @@ class ChatViewModel(
 
     fun cancelModelDownload(variant: ModelVariant) {
         modelDownloader?.cancelDownload(variant)
+    }
+
+    fun checkForAppUpdate(force: Boolean = true) {
+        val updater = appSelfUpdater ?: return
+        viewModelScope.launch {
+            updater.checkForUpdate(force = force)
+        }
+    }
+
+    fun installAppUpdate() {
+        appSelfUpdater?.startDownloadAndInstall()
+    }
+
+    fun cancelAppUpdateDownload() {
+        appSelfUpdater?.cancelDownload()
+    }
+
+    fun dismissAppUpdateBanner() {
+        _uiState.update { it.copy(appUpdateBannerDismissed = true) }
     }
 
     fun clearImportMessage() {
@@ -757,7 +796,8 @@ class ChatViewModel(
             thermalGuard: ThermalBatteryGuard,
             ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
             autoUpdater: LocalModelAutoUpdater? = null,
-            modelDownloader: ModelDownloader? = null
+            modelDownloader: ModelDownloader? = null,
+            appSelfUpdater: AppSelfUpdater? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -767,7 +807,8 @@ class ChatViewModel(
                         thermalGuard = thermalGuard,
                         ioDispatcher = ioDispatcher,
                         autoUpdater = autoUpdater,
-                        modelDownloader = modelDownloader
+                        modelDownloader = modelDownloader,
+                        appSelfUpdater = appSelfUpdater
                     ) as T
                 }
                 throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")

@@ -107,7 +107,8 @@ class OfflinePrivacyAndManifestTest {
             .filter {
                 it.isFile &&
                     (it.extension == "kt" || it.extension == "java") &&
-                    it.name != "ModelDownloader.kt"
+                    it.name != "ModelDownloader.kt" &&
+                    it.name != "AppSelfUpdater.kt"
             }
             .toList()
         assertTrue("Expected Kotlin source files under app/src/main/java", sourceFiles.isNotEmpty())
@@ -136,11 +137,14 @@ class OfflinePrivacyAndManifestTest {
 
         val downloaderFile = File(javaRoot, "com/cactus/localchat/data/ModelDownloader.kt")
         assertTrue(downloaderFile.isFile)
-        val downloaderContent = downloaderFile.readText()
-        assertFalse(
-            "ModelDownloader must never allow cleartext http:// URLs",
-            Regex("http://", RegexOption.IGNORE_CASE).containsMatchIn(downloaderContent)
-        )
+        val selfUpdaterFile = File(javaRoot, "com/cactus/localchat/data/AppSelfUpdater.kt")
+        assertTrue(selfUpdaterFile.isFile)
+        listOf(downloaderFile, selfUpdaterFile).forEach { file ->
+            assertFalse(
+                "${file.name} must never allow cleartext http:// URLs",
+                Regex("http://", RegexOption.IGNORE_CASE).containsMatchIn(file.readText())
+            )
+        }
 
         val appGradle = File(projectDir, "app/build.gradle.kts")
         assertTrue(appGradle.isFile)

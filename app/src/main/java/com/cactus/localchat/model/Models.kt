@@ -208,3 +208,34 @@ data class ModelDownloadProgress(
             null
         }
 }
+
+enum class AppUpdateStatus {
+    IDLE,
+    CHECKING,
+    UP_TO_DATE,
+    UPDATE_AVAILABLE,
+    DOWNLOADING,
+    READY_TO_INSTALL,
+    PERMISSION_REQUIRED,
+    ERROR
+}
+
+data class AppUpdateState(
+    val currentVersion: String = "1.0.2",
+    val status: AppUpdateStatus = AppUpdateStatus.IDLE,
+    val latestVersion: String? = null,
+    val apkName: String? = null,
+    val apkDownloadUrl: String? = null,
+    val apkSizeBytes: Long = -1L,
+    val bytesDownloaded: Long = 0L,
+    val downloadedApkPath: String? = null,
+    val releaseNotes: String? = null,
+    val message: String? = null
+) {
+    val progressFraction: Float?
+        get() = if (apkSizeBytes > 0L) {
+            (bytesDownloaded.toFloat() / apkSizeBytes.toFloat()).coerceIn(0f, 1f)
+        } else {
+            null
+        }
+}

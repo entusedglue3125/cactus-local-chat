@@ -55,7 +55,7 @@ import java.util.concurrent.TimeUnit
 private class FakeModelHttpTransport(
     private val handler: (String) -> OpenedHttpDownload
 ) : ModelHttpTransport {
-    override fun openDownload(url: String): OpenedHttpDownload = handler(url)
+    override fun openDownload(url: String, acceptHeader: String): OpenedHttpDownload = handler(url)
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)

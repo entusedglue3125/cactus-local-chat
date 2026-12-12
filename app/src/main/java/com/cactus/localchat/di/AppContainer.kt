@@ -2,6 +2,7 @@ package com.cactus.localchat.di
 
 import android.content.Context
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.cactus.localchat.data.AppSelfUpdater
 import com.cactus.localchat.data.CactusInferenceRepository
 import com.cactus.localchat.data.LocalModelAutoUpdater
 import com.cactus.localchat.data.ModelDownloader
@@ -38,6 +39,12 @@ class AppContainer(context: Context) {
     val modelDownloader: ModelDownloader = ModelDownloader(
         repository = inferenceRepository,
         thermalGuard = thermalBatteryGuard,
+        scope = applicationScope,
+        ioDispatcher = Dispatchers.IO
+    )
+
+    val appSelfUpdater: AppSelfUpdater = AppSelfUpdater(
+        context = appContext,
         scope = applicationScope,
         ioDispatcher = Dispatchers.IO
     )
