@@ -427,4 +427,42 @@ class CactusInferenceRepositoryTest {
         collectJob.join()
         assertFalse("cancelGeneration should have been invoked", blockingEngine.cancelCalls.isEmpty())
     }
+
+    @Test
+    fun parseMirageJsonSupportsRealCactusMirageSchemaWithCaptionAndObjectMaps() = runTest {
+        val lifecycleOwner = TestLifecycleOwner(
+            initialState = Lifecycle.State.STARTED,
+            coroutineDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+        val repo = CactusInferenceRepository(
+            context = context,
+            engine = fakeEngine,
+            processLifecycle = lifecycleOwner.lifecycle,
+            scope = this
+        )
+
+        val realMirageJson = """
+            {
+              "caption": "Developer sitting with a glowing laptop keyboard",
+              "objects": [
+                {"label": "laptop", "confidence": 0.96},
+                {"name": "keyboard"}
+              ],
+              "text": [
+                {"text": "GIGABYTE", "confidence": 0.94, "bbox": [120, 410, 260, 438]},
+                "val state = uiState.collectAsState()"
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = repo.parseMirageJson(realMirageJson)
+        assertEquals("Developer sitting with a glowing laptop keyboard", parsed.sceneDescription)
+        assertEquals(listOf("laptop", "keyboard"), parsed.objects)
+        assertEquals(2, parsed.textBlocks.size)
+        assertEquals("GIGABYTE", parsed.textBlocks[0].text)
+        assertEquals(0.94f, parsed.textBlocks[0].confidence, 0.001f)
+        assertEquals(120f, parsed.textBlocks[0].boundingBox!!.left, 0.001f)
+        assertEquals("val state = uiState.collectAsState()", parsed.textBlocks[1].text)
+        assertEquals(1.0f, parsed.textBlocks[1].confidence, 0.001f)
+    }
 }

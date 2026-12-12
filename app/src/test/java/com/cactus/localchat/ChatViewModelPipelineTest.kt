@@ -359,4 +359,37 @@ class ChatViewModelPipelineTest {
         }
         assertEquals(ModelVariant.MIRAGE, vm.uiState.value.missingModelError!!.variant)
     }
+
+    @Test
+    fun mirageOnlyOcrDisplaysExtractedSummaryWhenGemma4IsMissing() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.MIRAGE)
+        fakeEngine.mirageJsonResponse = """
+            {
+              "scene": "Invoice receipt on desk",
+              "objects": [{"label": "receipt"}],
+              "text": [{"text": "Total: $42.50", "confidence": 0.95}]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(this)
+        vm.attachImage("/tmp/receipt_only.jpg")
+        vm.sendMessage("Analyze this image.")
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.missingModelError != null &&
+                vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && it.content.isNotBlank() }
+        }
+
+        val err = vm.uiState.value.missingModelError!!
+        assertEquals(ModelVariant.GEMMA_4_E4B, err.variant)
+
+        val assistantMsg = vm.uiState.value.messages.last { it.role == MessageRole.ASSISTANT }
+        assertEquals(ModelVariant.MIRAGE.displayName, assistantMsg.modelLabel)
+        assertTrue(assistantMsg.content.contains("Invoice receipt on desk"))
+        assertTrue(assistantMsg.content.contains("receipt"))
+        assertTrue(assistantMsg.content.contains("Total: $42.50"))
+        assertTrue(assistantMsg.content.contains("Gemma 4 E4B"))
+        assertFalse(assistantMsg.isStreaming)
+    }
 }

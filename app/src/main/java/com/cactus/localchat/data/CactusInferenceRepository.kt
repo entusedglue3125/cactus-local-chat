@@ -330,7 +330,7 @@ class CactusInferenceRepository(
 
         return try {
             val root = JSONObject(rawJson)
-            val sceneDescription = listOf("scene_description", "sceneDescription", "description")
+            val sceneDescription = listOf("scene_description", "sceneDescription", "scene", "caption", "description")
                 .firstNotNullOfOrNull { key ->
                     root.optNonNullString(key).takeIf { it.isNotBlank() }
                 } ?: ""
@@ -339,14 +339,27 @@ class CactusInferenceRepository(
             val objectsArray = root.optJSONArray("objects")
             if (objectsArray != null) {
                 for (i in 0 until objectsArray.length()) {
-                    val value = objectsArray.optNonNullString(i).trim()
-                    if (value.isNotEmpty()) {
-                        objects.add(value)
+                    when (val item = objectsArray.opt(i)) {
+                        is JSONObject -> {
+                            val label = listOf("label", "name", "class", "category")
+                                .firstNotNullOfOrNull { key ->
+                                    item.optNonNullString(key).takeIf { it.isNotBlank() }
+                                }
+                            if (!label.isNullOrBlank()) {
+                                objects.add(label.trim())
+                            }
+                        }
+                        else -> {
+                            val value = objectsArray.optNonNullString(i).trim()
+                            if (value.isNotEmpty()) {
+                                objects.add(value)
+                            }
+                        }
                     }
                 }
             }
 
-            val blocksArray = listOf("text_blocks", "blocks", "ocr_blocks")
+            val blocksArray = listOf("text_blocks", "blocks", "ocr_blocks", "text", "lines")
                 .firstNotNullOfOrNull { key -> root.optJSONArray(key) }
             val textBlocks = mutableListOf<OcrTextBlock>()
             if (blocksArray != null) {

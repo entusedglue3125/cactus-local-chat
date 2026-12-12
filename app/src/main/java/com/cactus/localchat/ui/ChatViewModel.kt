@@ -330,6 +330,7 @@ class ChatViewModel(
         val myGenerationId = ++activeGenerationId
         generationJob = viewModelScope.launch {
             var assistantAdded = false
+            var extractedMirageOcr: com.cactus.localchat.model.MirageOcrResult? = null
             try {
                 val ocrContext: String?
                 val streamImagePath: String?
@@ -339,6 +340,7 @@ class ChatViewModel(
                         repository.runMirageOcr(attachment.imagePath, effectiveThreads)
                     }
                     val parsedOcr = ocrResult.getOrElse { error -> throw error }
+                    extractedMirageOcr = parsedOcr
                     _uiState.update { state ->
                         state.copy(
                             messages = state.messages.map { msg ->
@@ -448,18 +450,34 @@ class ChatViewModel(
                     )
                 }
             } catch (mme: MissingModelException) {
+                val mirageFallback = extractedMirageOcr?.let { ocr ->
+                    formatMirageOnlySummary(ocr, mme.variant)
+                }
                 _uiState.update { state ->
                     val isCurrent = activeGenerationId == myGenerationId
-                    val cleanedMessages = if (assistantAdded) {
+                    val cleanedMessages = if (assistantAdded && mirageFallback == null) {
                         state.messages.filterNot { it.id == assistantMessageId && it.content.isEmpty() }
                     } else {
                         state.messages
                     }
+                    val finalMessages = cleanedMessages.map { msg ->
+                        if (msg.id == assistantMessageId) {
+                            if (mirageFallback != null && msg.content.isEmpty()) {
+                                msg.copy(
+                                    content = mirageFallback,
+                                    modelLabel = ModelVariant.MIRAGE.displayName,
+                                    isStreaming = false
+                                )
+                            } else {
+                                msg.copy(isStreaming = false)
+                            }
+                        } else {
+                            msg
+                        }
+                    }
                     state.copy(
                         isGenerating = if (isCurrent) false else state.isGenerating,
-                        messages = cleanedMessages.map { msg ->
-                            if (msg.id == assistantMessageId) msg.copy(isStreaming = false) else msg
-                        },
+                        messages = finalMessages,
                         missingModelError = MissingModelError(
                             variant = mme.variant,
                             expectedDir = mme.expectedDir,
@@ -750,6 +768,33 @@ class ChatViewModel(
 
         retained.reverse()
         return retained
+    }
+
+    private fun formatMirageOnlySummary(
+        ocr: com.cactus.localchat.model.MirageOcrResult,
+        missingLlm: ModelVariant
+    ): String {
+        return buildString {
+            appendLine("**Cactus Mirage OCR Extracted:**")
+            if (ocr.sceneDescription.isNotBlank()) {
+                appendLine("- **Scene:** ${ocr.sceneDescription}")
+            }
+            if (ocr.objects.isNotEmpty()) {
+                appendLine("- **Objects:** ${ocr.objects.joinToString(", ")}")
+            }
+            if (ocr.textBlocks.isNotEmpty()) {
+                appendLine()
+                appendLine("**Text Blocks:**")
+                ocr.textBlocks.forEach { block ->
+                    appendLine("- ${block.text}")
+                }
+            } else {
+                appendLine()
+                appendLine("_No text blocks detected._")
+            }
+            appendLine()
+            append("_Note: ${missingLlm.displayName} is not installed yet. Download it in Model Manager for full conversational reasoning over OCR._")
+        }
     }
 
     private fun buildPrompt(
