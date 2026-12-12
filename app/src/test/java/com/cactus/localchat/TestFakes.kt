@@ -76,6 +76,7 @@ class FakeCactusEngineBridge(
     """.trimIndent()
 
     var blockGenerateUntilCancelled: Boolean = false
+    var simulatedInitError: String? = null
     @Volatile
     var activeGenerationStartedLatch: CountDownLatch? = null
     private val activeGenerateCancelled = AtomicBoolean(false)
@@ -88,9 +89,11 @@ class FakeCactusEngineBridge(
         mmprojPath: String?
     ): Long {
         initModelCalls.add(InitModelCall(modelPath, nCtx, threads, mmap, mmprojPath))
-        if (!isNativeAvailable) return -1L
+        if (!isNativeAvailable || simulatedInitError != null) return -1L
         return handleCounter.incrementAndGet()
     }
+
+    override fun getLastError(): String = simulatedInitError ?: ""
 
     override fun generate(
         handle: Long,

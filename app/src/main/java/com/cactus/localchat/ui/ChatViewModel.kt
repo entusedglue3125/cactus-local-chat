@@ -502,18 +502,34 @@ class ChatViewModel(
                     )
                 }
             } catch (t: Throwable) {
+                val mirageFallback = extractedMirageOcr?.let { ocr ->
+                    formatMirageOnlySummary(ocr, targetModel)
+                }
                 _uiState.update { state ->
                     val isCurrent = activeGenerationId == myGenerationId
-                    val cleanedMessages = if (assistantAdded) {
+                    val cleanedMessages = if (assistantAdded && mirageFallback == null) {
                         state.messages.filterNot { it.id == assistantMessageId && it.content.isEmpty() }
                     } else {
                         state.messages
                     }
+                    val finalMessages = cleanedMessages.map { msg ->
+                        if (msg.id == assistantMessageId) {
+                            if (mirageFallback != null && msg.content.isEmpty()) {
+                                msg.copy(
+                                    content = mirageFallback,
+                                    modelLabel = ModelVariant.MIRAGE.displayName,
+                                    isStreaming = false
+                                )
+                            } else {
+                                msg.copy(isStreaming = false)
+                            }
+                        } else {
+                            msg
+                        }
+                    }
                     state.copy(
                         isGenerating = if (isCurrent) false else state.isGenerating,
-                        messages = cleanedMessages.map { msg ->
-                            if (msg.id == assistantMessageId) msg.copy(isStreaming = false) else msg
-                        },
+                        messages = finalMessages,
                         statusMessage = t.message ?: "Inference failed"
                     )
                 }
@@ -727,6 +743,19 @@ class ChatViewModel(
 
     fun cancelModelDownload(variant: ModelVariant) {
         modelDownloader?.cancelDownload(variant)
+    }
+
+    fun deleteModel(variant: ModelVariant) {
+        modelDownloader?.cancelDownload(variant)
+        viewModelScope.launch {
+            val refreshed = repository.deleteModel(variant)
+            _uiState.update { state ->
+                state.copy(
+                    modelStorageInfo = refreshed,
+                    lastImportMessage = "Removed ${variant.displayName} weights from device storage."
+                )
+            }
+        }
     }
 
     fun checkForAppUpdate(force: Boolean = true) {

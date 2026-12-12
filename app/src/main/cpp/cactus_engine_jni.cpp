@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -26,12 +29,87 @@
 namespace {
 
 constexpr uint32_t MAGIC_LLM = 0x4C4C4D34u;
+constexpr uint32_t MAGIC_CACT_LLM = 0x43414354u;
 constexpr uint32_t MAGIC_MIRAGE = 0x4D495241u;
 constexpr int kMaxMirageImageEdge = 1536;
 constexpr size_t kMirageOutputCapacity = 1024 * 1024;
+constexpr size_t kCactCompleteCapacity = 256 * 1024;
 
 std::once_flag g_llama_init_once;
-std::mutex g_mirage_mutex;
+std::mutex g_cactus_mutex;
+std::mutex g_error_mutex;
+std::string g_last_error;
+const void* g_active_cactus_ptr = nullptr;
+
+void clear_last_error() {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    g_last_error.clear();
+}
+
+void set_last_error(const std::string& msg) {
+    if (msg.empty()) return;
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    if (g_last_error.empty()) {
+        g_last_error = msg;
+    } else if (g_last_error.find(msg) == std::string::npos && g_last_error.size() < 512) {
+        g_last_error += " | " + msg;
+    }
+}
+
+std::string get_last_error_copy() {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
+    return g_last_error;
+}
+
+void android_llama_log_callback(enum ggml_log_level level, const char* text, void* /*user_data*/) {
+    if (!text) return;
+    std::string msg(text);
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) {
+        msg.pop_back();
+    }
+    if (msg.empty()) return;
+
+    int prio = ANDROID_LOG_INFO;
+    if (level == GGML_LOG_LEVEL_ERROR) {
+        prio = ANDROID_LOG_ERROR;
+        set_last_error(msg);
+    } else if (level == GGML_LOG_LEVEL_WARN) {
+        prio = ANDROID_LOG_WARN;
+    } else if (level == GGML_LOG_LEVEL_DEBUG) {
+        prio = ANDROID_LOG_DEBUG;
+    }
+    __android_log_print(prio, LOG_TAG, "%s", msg.c_str());
+}
+
+bool ends_with_ignore_case(const std::string& value, const std::string& suffix) {
+    if (value.size() < suffix.size()) return false;
+    size_t offset = value.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(value[offset + i])) !=
+            std::tolower(static_cast<unsigned char>(suffix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string basename_of(const std::string& path) {
+    size_t pos = path.find_last_of('/');
+    return pos == std::string::npos ? path : path.substr(pos + 1);
+}
+
+std::string format_size_human(size_t bytes) {
+    char buf[64];
+    double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    if (mb >= 1024.0) {
+        std::snprintf(buf, sizeof(buf), "%.2f GB", mb / 1024.0);
+    } else if (mb >= 1.0) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", mb);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%zu B", bytes);
+    }
+    return std::string(buf);
+}
 
 struct EngineHandle {
     uint32_t magic;
@@ -73,6 +151,11 @@ struct MirageHandle : EngineHandle {
     MirageHandle() : EngineHandle(MAGIC_MIRAGE) {}
 
     ~MirageHandle() override {
+        std::lock_guard<std::mutex> lock(g_cactus_mutex);
+        if (g_active_cactus_ptr == mapped_ptr ||
+            (!heap_weights.empty() && g_active_cactus_ptr == heap_weights.data())) {
+            g_active_cactus_ptr = nullptr;
+        }
         if (mapped_ptr != MAP_FAILED && mapped_size > 0) {
             munmap(mapped_ptr, mapped_size);
             mapped_ptr = MAP_FAILED;
@@ -85,6 +168,105 @@ struct MirageHandle : EngineHandle {
         heap_weights.clear();
     }
 };
+
+struct CactLlmHandle : EngineHandle {
+    int fd = -1;
+    void* mapped_ptr = MAP_FAILED;
+    size_t mapped_size = 0;
+    std::vector<uint8_t> heap_weights;
+    const unsigned char* cact_bytes = nullptr;
+    std::atomic<bool> cancel_requested{false};
+
+    CactLlmHandle() : EngineHandle(MAGIC_CACT_LLM) {}
+
+    ~CactLlmHandle() override {
+        std::lock_guard<std::mutex> lock(g_cactus_mutex);
+        if (g_active_cactus_ptr == cact_bytes) {
+            g_active_cactus_ptr = nullptr;
+        }
+        if (mapped_ptr != MAP_FAILED && mapped_size > 0) {
+            munmap(mapped_ptr, mapped_size);
+            mapped_ptr = MAP_FAILED;
+            mapped_size = 0;
+        }
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        heap_weights.clear();
+        cact_bytes = nullptr;
+    }
+};
+
+bool map_or_read_cact_file(
+    const std::string& path,
+    jboolean mmap,
+    int& out_fd,
+    void*& out_mapped_ptr,
+    size_t& out_mapped_size,
+    std::vector<uint8_t>& out_heap_weights,
+    const unsigned char*& out_bytes,
+    size_t& out_file_size
+) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        set_last_error("Cannot open " + basename_of(path) + ": " + std::strerror(errno));
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        set_last_error("Invalid file size for " + basename_of(path));
+        close(fd);
+        return false;
+    }
+    size_t file_size = static_cast<size_t>(st.st_size);
+    const unsigned char* bytes = nullptr;
+
+    if (mmap == JNI_TRUE) {
+        void* ptr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (ptr != MAP_FAILED) {
+            out_fd = fd;
+            out_mapped_ptr = ptr;
+            out_mapped_size = file_size;
+            bytes = static_cast<const unsigned char*>(ptr);
+        }
+    }
+
+    if (!bytes) {
+        out_heap_weights.resize(file_size);
+        size_t total = 0;
+        while (total < file_size) {
+            ssize_t r = read(fd, out_heap_weights.data() + total, file_size - total);
+            if (r <= 0) break;
+            total += static_cast<size_t>(r);
+        }
+        close(fd);
+        if (total != file_size) {
+            set_last_error("Failed reading weights for " + basename_of(path));
+            out_heap_weights.clear();
+            return false;
+        }
+        bytes = out_heap_weights.data();
+    }
+
+    out_bytes = bytes;
+    out_file_size = file_size;
+    return true;
+}
+
+bool ensure_cactus_loaded_locked(const unsigned char* bytes, size_t size, int threads) {
+    cactus_set_threads(threads);
+    if (g_active_cactus_ptr == bytes) {
+        return true;
+    }
+    if (cactus_load(bytes, static_cast<unsigned long long>(size)) < 0) {
+        const char* err = cactus_last_error();
+        set_last_error(std::string("cactus_load failed: ") + (err ? err : "unknown error"));
+        return false;
+    }
+    g_active_cactus_ptr = bytes;
+    return true;
+}
 
 std::string jstring_to_std(JNIEnv* env, jstring value) {
     if (!value) return "";
@@ -275,6 +457,14 @@ bool emit_token(JNIEnv* env, jobject callback, jmethodID on_token_mid, const std
 
 extern "C" {
 
+JNIEXPORT jstring JNICALL
+Java_com_cactus_localchat_jni_CactusJNI_nativeGetLastError(
+    JNIEnv* env,
+    jclass /*clazz*/
+) {
+    return env->NewStringUTF(get_last_error_copy().c_str());
+}
+
 JNIEXPORT jlong JNICALL
 Java_com_cactus_localchat_jni_CactusJNI_nativeInit(
     JNIEnv* env,
@@ -285,40 +475,132 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInit(
     jboolean mmap,
     jstring mmproj_path
 ) {
+    clear_last_error();
     std::call_once(g_llama_init_once, []() {
+        llama_log_set(android_llama_log_callback, nullptr);
         llama_backend_init();
     });
 
     const std::string model_file = jstring_to_std(env, model_path);
     const std::string mmproj_file = jstring_to_std(env, mmproj_path);
     if (model_file.empty()) {
+        set_last_error("Empty model file path");
         LOGE("nativeInit: empty modelPath");
         return -1L;
     }
 
+    int inspect_fd = open(model_file.c_str(), O_RDONLY);
+    if (inspect_fd < 0) {
+        set_last_error("Cannot open " + basename_of(model_file) + ": " + std::strerror(errno));
+        LOGE("nativeInit: open failed for %s: %s", model_file.c_str(), std::strerror(errno));
+        return -1L;
+    }
+    struct stat st{};
+    if (fstat(inspect_fd, &st) != 0 || st.st_size <= 1024) {
+        size_t sz = st.st_size > 0 ? static_cast<size_t>(st.st_size) : 0u;
+        set_last_error("Model file " + basename_of(model_file) + " is too small (" + format_size_human(sz) + ") or corrupt");
+        close(inspect_fd);
+        return -1L;
+    }
+    uint8_t header[16] = {0};
+    ssize_t hdr_read = read(inspect_fd, header, sizeof(header));
+    close(inspect_fd);
+
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    const bool is_gguf = hdr_read >= 4 &&
+        header[0] == 'G' && header[1] == 'G' && header[2] == 'U' && header[3] == 'F';
     int bounded_threads = std::max(1, std::min(8, static_cast<int>(threads)));
+
+    if (!is_gguf) {
+        if (ends_with_ignore_case(model_file, ".cact")) {
+            auto* cact_handle = new CactLlmHandle();
+            size_t cact_size = 0;
+            if (!map_or_read_cact_file(
+                    model_file,
+                    mmap,
+                    cact_handle->fd,
+                    cact_handle->mapped_ptr,
+                    cact_handle->mapped_size,
+                    cact_handle->heap_weights,
+                    cact_handle->cact_bytes,
+                    cact_size
+                )) {
+                delete cact_handle;
+                return -1L;
+            }
+            std::lock_guard<std::mutex> lock(g_cactus_mutex);
+            g_active_cactus_ptr = nullptr;
+            if (!ensure_cactus_loaded_locked(cact_handle->cact_bytes, cact_size, bounded_threads)) {
+                delete cact_handle;
+                return -1L;
+            }
+            int models_mask = cactus_models();
+            if ((models_mask & CACTUS_TEXT) == 0) {
+                set_last_error("Archive " + basename_of(model_file) + " does not contain a text chat model (mask=" + std::to_string(models_mask) + ")");
+                delete cact_handle;
+                return -1L;
+            }
+            if (cactus_init("", nullptr, nullptr) < 0) {
+                const char* err = cactus_last_error();
+                set_last_error(std::string("cactus_init failed: ") + (err ? err : "unknown error"));
+                delete cact_handle;
+                return -1L;
+            }
+            LOGI("nativeInit: loaded .cact LLM %s (%zu bytes)", model_file.c_str(), cact_size);
+            return reinterpret_cast<jlong>(cact_handle);
+        }
+
+        bool looks_like_text = hdr_read >= 5 && (header[0] == '<' || header[0] == '{');
+        std::string reason = looks_like_text
+            ? "Downloaded file appears to be an HTML/JSON error page instead of model weights"
+            : "Unsupported model format for " + basename_of(model_file) + " (" + format_size_human(file_size) + ")";
+        set_last_error(reason + ". Delete this model in Model Manager and download or import a valid .gguf or .cact file.");
+        LOGE("nativeInit: %s", reason.c_str());
+        return -1L;
+    }
+
     int bounded_ctx = std::max(512, static_cast<int>(n_ctx));
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
     mparams.load_mode = (mmap == JNI_TRUE) ? LLAMA_LOAD_MODE_MMAP : LLAMA_LOAD_MODE_NONE;
+    // Keep weights directly memory-mapped on Android when mmap=true instead of repacking gigabytes into RAM.
+    mparams.use_extra_bufts = (mmap != JNI_TRUE);
 
     llama_model* model = llama_model_load_from_file(model_file.c_str(), mparams);
     if (!model) {
-        LOGE("nativeInit: llama_model_load_from_file failed for %s", model_file.c_str());
+        if (get_last_error_copy().empty()) {
+            set_last_error("llama_model_load_from_file failed for " + basename_of(model_file) + " (" + format_size_human(file_size) + ")");
+        }
+        LOGE("nativeInit: llama_model_load_from_file failed for %s: %s",
+             model_file.c_str(), get_last_error_copy().c_str());
         return -1L;
     }
 
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(bounded_ctx);
     cparams.n_batch = 512;
+    cparams.n_ubatch = 256;
     cparams.n_threads = bounded_threads;
     cparams.n_threads_batch = bounded_threads;
     cparams.no_perf = true;
 
     llama_context* ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
-        LOGE("nativeInit: llama_init_from_model failed");
+        LOGE("nativeInit: llama_init_from_model failed at n_ctx=%d; retrying with conservative batch/ctx", bounded_ctx);
+        cparams.n_batch = 256;
+        cparams.n_ubatch = 128;
+        if (bounded_ctx > 2048) {
+            cparams.n_ctx = 2048;
+            bounded_ctx = 2048;
+        }
+        ctx = llama_init_from_model(model, cparams);
+    }
+    if (!ctx) {
+        if (get_last_error_copy().empty()) {
+            set_last_error("Failed to allocate inference context (n_ctx=" + std::to_string(bounded_ctx) + ") for " + basename_of(model_file));
+        }
+        LOGE("nativeInit: llama_init_from_model failed: %s", get_last_error_copy().c_str());
         llama_model_free(model);
         return -1L;
     }
@@ -342,6 +624,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInit(
     handle->mtmd = mtmd_ctx;
     handle->n_ctx = bounded_ctx;
 
+    clear_last_error();
     LOGI("nativeInit: loaded %s (n_ctx=%d, threads=%d, mmap=%d, mtmd=%d)",
          model_file.c_str(), bounded_ctx, bounded_threads, mmap == JNI_TRUE ? 1 : 0, mtmd_ctx != nullptr ? 1 : 0);
     return reinterpret_cast<jlong>(handle);
@@ -361,25 +644,61 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
 ) {
     if (raw_handle <= 0L) return -1;
     auto* base_handle = reinterpret_cast<EngineHandle*>(raw_handle);
-    if (base_handle->magic != MAGIC_LLM) return -1;
-    auto* handle = static_cast<LlmHandle*>(base_handle);
-
-    if (!handle->model || !handle->ctx) return -1;
-    handle->cancel_requested.store(false);
 
     const std::string prompt = jstring_to_std(env, jprompt);
     const std::string image_path = jstring_to_std(env, jimage_path);
     int bounded_threads = std::max(1, std::min(8, static_cast<int>(threads)));
     int bounded_max_tokens = std::max(1, static_cast<int>(max_tokens));
 
-    llama_set_n_threads(handle->ctx, bounded_threads, bounded_threads);
-    llama_memory_clear(llama_get_memory(handle->ctx), true);
-
     jclass cb_cls = callback ? env->GetObjectClass(callback) : nullptr;
     jmethodID on_token_mid = cb_cls
         ? env->GetMethodID(cb_cls, "onToken", "(Ljava/lang/String;)Z")
         : nullptr;
     if (cb_cls) env->DeleteLocalRef(cb_cls);
+
+    if (base_handle->magic == MAGIC_CACT_LLM) {
+        auto* cact_handle = static_cast<CactLlmHandle*>(base_handle);
+        cact_handle->cancel_requested.store(false);
+        std::lock_guard<std::mutex> lock(g_cactus_mutex);
+        size_t size = cact_handle->mapped_size > 0
+            ? cact_handle->mapped_size
+            : cact_handle->heap_weights.size();
+        if (!ensure_cactus_loaded_locked(cact_handle->cact_bytes, size, bounded_threads)) {
+            return -1;
+        }
+        cactus_reset();
+        if (cactus_init("", nullptr, nullptr) < 0) {
+            return -2;
+        }
+        std::vector<char> out_buf(kCactCompleteCapacity, '\0');
+        int rc = cactus_complete(
+            prompt.c_str(),
+            nullptr,
+            0,
+            bounded_max_tokens,
+            out_buf.data(),
+            static_cast<int>(out_buf.size())
+        );
+        if (rc < 0) {
+            const char* err = cactus_last_error();
+            set_last_error(std::string("cactus_complete failed: ") + (err ? err : "unknown error"));
+            return -3;
+        }
+        std::string reply(out_buf.data());
+        if (!reply.empty() && !cact_handle->cancel_requested.load()) {
+            emit_token(env, callback, on_token_mid, reply);
+        }
+        return 0;
+    }
+
+    if (base_handle->magic != MAGIC_LLM) return -1;
+    auto* handle = static_cast<LlmHandle*>(base_handle);
+
+    if (!handle->model || !handle->ctx) return -1;
+    handle->cancel_requested.store(false);
+
+    llama_set_n_threads(handle->ctx, bounded_threads, bounded_threads);
+    llama_memory_clear(llama_get_memory(handle->ctx), true);
 
     const llama_vocab* vocab = llama_model_get_vocab(handle->model);
     if (!vocab) return -1;
@@ -536,6 +855,8 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeCancelGeneration(
     auto* base_handle = reinterpret_cast<EngineHandle*>(raw_handle);
     if (base_handle->magic == MAGIC_LLM) {
         static_cast<LlmHandle*>(base_handle)->cancel_requested.store(true);
+    } else if (base_handle->magic == MAGIC_CACT_LLM) {
+        static_cast<CactLlmHandle*>(base_handle)->cancel_requested.store(true);
     }
 }
 
@@ -547,72 +868,49 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInitMirage(
     jint threads,
     jboolean mmap
 ) {
+    clear_last_error();
     const std::string path = jstring_to_std(env, model_path);
     if (path.empty()) {
+        set_last_error("Empty Mirage model path");
         LOGE("nativeInitMirage: empty path");
         return -1L;
     }
 
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        LOGE("nativeInitMirage: failed to open %s", path.c_str());
-        return -1L;
-    }
-
-    struct stat st{};
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
-        LOGE("nativeInitMirage: invalid file size for %s", path.c_str());
-        close(fd);
-        return -1L;
-    }
-
     auto* handle = new MirageHandle();
-    const size_t file_size = static_cast<size_t>(st.st_size);
     const unsigned char* cact_bytes = nullptr;
-
-    if (mmap == JNI_TRUE) {
-        void* ptr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
-        if (ptr != MAP_FAILED) {
-            handle->fd = fd;
-            handle->mapped_ptr = ptr;
-            handle->mapped_size = file_size;
-            cact_bytes = static_cast<const unsigned char*>(ptr);
-        }
-    }
-
-    if (!cact_bytes) {
-        handle->heap_weights.resize(file_size);
-        size_t total = 0;
-        while (total < file_size) {
-            ssize_t r = read(fd, handle->heap_weights.data() + total, file_size - total);
-            if (r <= 0) break;
-            total += static_cast<size_t>(r);
-        }
-        close(fd);
-        if (total != file_size) {
-            LOGE("nativeInitMirage: failed reading weights for %s", path.c_str());
-            delete handle;
-            return -1L;
-        }
-        cact_bytes = handle->heap_weights.data();
+    size_t file_size = 0;
+    if (!map_or_read_cact_file(
+            path,
+            mmap,
+            handle->fd,
+            handle->mapped_ptr,
+            handle->mapped_size,
+            handle->heap_weights,
+            cact_bytes,
+            file_size
+        )) {
+        delete handle;
+        return -1L;
     }
 
     int bounded_threads = std::max(1, std::min(8, static_cast<int>(threads)));
-    std::lock_guard<std::mutex> lock(g_mirage_mutex);
-    cactus_set_threads(bounded_threads);
-    if (cactus_load(cact_bytes, static_cast<unsigned long long>(file_size)) < 0) {
-        LOGE("nativeInitMirage: cactus_load failed: %s", cactus_last_error() ? cactus_last_error() : "unknown");
+    std::lock_guard<std::mutex> lock(g_cactus_mutex);
+    g_active_cactus_ptr = nullptr;
+    if (!ensure_cactus_loaded_locked(cact_bytes, file_size, bounded_threads)) {
+        LOGE("nativeInitMirage: cactus_load failed: %s", get_last_error_copy().c_str());
         delete handle;
         return -1L;
     }
 
     int models_mask = cactus_models();
     if ((models_mask & CACTUS_VISION) == 0) {
+        set_last_error("Loaded Mirage archive does not expose vision capability");
         LOGE("nativeInitMirage: loaded archive does not expose CACTUS_VISION (mask=%d)", models_mask);
         delete handle;
         return -1L;
     }
 
+    clear_last_error();
     LOGI("nativeInitMirage: loaded Mirage (%zu bytes, mmap=%d)", file_size, handle->mapped_ptr != MAP_FAILED ? 1 : 0);
     return reinterpret_cast<jlong>(handle);
 }
@@ -628,6 +926,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
     if (raw_handle <= 0L) return env->NewStringUTF("");
     auto* base_handle = reinterpret_cast<EngineHandle*>(raw_handle);
     if (base_handle->magic != MAGIC_MIRAGE) return env->NewStringUTF("");
+    auto* mirage_handle = static_cast<MirageHandle*>(base_handle);
 
     const std::string image_path = jstring_to_std(env, jimage_path);
     if (image_path.empty()) return env->NewStringUTF("");
@@ -643,8 +942,16 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
     std::vector<char> output(kMirageOutputCapacity, '\0');
     int bounded_threads = std::max(1, std::min(8, static_cast<int>(threads)));
 
-    std::lock_guard<std::mutex> lock(g_mirage_mutex);
-    cactus_set_threads(bounded_threads);
+    std::lock_guard<std::mutex> lock(g_cactus_mutex);
+    const unsigned char* bytes = mirage_handle->mapped_ptr != MAP_FAILED
+        ? static_cast<const unsigned char*>(mirage_handle->mapped_ptr)
+        : mirage_handle->heap_weights.data();
+    size_t size = mirage_handle->mapped_size > 0
+        ? mirage_handle->mapped_size
+        : mirage_handle->heap_weights.size();
+    if (!ensure_cactus_loaded_locked(bytes, size, bounded_threads)) {
+        return env->NewStringUTF("");
+    }
 
     const char* primary_opts = R"({"sections":["objects","text"],"fields":["bbox","conf"]})";
     int rc = cactus_describe(

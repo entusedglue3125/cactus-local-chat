@@ -175,7 +175,14 @@ class CactusInferenceRepository(
             mmprojPath = mmprojFile?.absolutePath
         )
         if (handle <= 0L) {
-            return ModelLoadResult.Error("Failed to initialize ${variant.displayName}")
+            val detail = engine.getLastError().trim()
+            val sizeLabel = formatReadableSize(modelFile.length())
+            val msg = if (detail.isNotEmpty()) {
+                "Failed to initialize ${variant.displayName} (${modelFile.name}, $sizeLabel): $detail"
+            } else {
+                "Failed to initialize ${variant.displayName} (${modelFile.name}, $sizeLabel)"
+            }
+            return ModelLoadResult.Error(msg)
         }
 
         activeLlmHandle = handle
@@ -297,9 +304,13 @@ class CactusInferenceRepository(
                     mmap = true
                 )
                 if (handle <= 0L) {
-                    return@withContext Result.failure(
-                        IllegalStateException("Failed to initialize Cactus Mirage")
-                    )
+                    val detail = engine.getLastError().trim()
+                    val msg = if (detail.isNotEmpty()) {
+                        "Failed to initialize Cactus Mirage: $detail"
+                    } else {
+                        "Failed to initialize Cactus Mirage"
+                    }
+                    return@withContext Result.failure(IllegalStateException(msg))
                 }
                 activeMirageHandle = handle
             }
@@ -833,6 +844,29 @@ class CactusInferenceRepository(
 
     suspend fun getAllModelStorageInfo(): List<ModelStorageInfo> = withContext(ioDispatcher) {
         ModelVariant.entries.map { variant -> readModelStorageInfo(variant) }
+    }
+
+    suspend fun deleteModel(variant: ModelVariant): List<ModelStorageInfo> = withContext(ioDispatcher) {
+        unloadVariantIfActive(variant)
+        val dir = modelDirectoryFor(variant)
+        if (dir.exists()) {
+            dir.listFiles()?.forEach { child ->
+                if (child.isDirectory) {
+                    child.deleteRecursively()
+                } else {
+                    child.delete()
+                }
+            }
+        }
+        ModelVariant.entries.map { entry -> readModelStorageInfo(entry) }
+    }
+
+    private fun formatReadableSize(bytes: Long): String {
+        val gb = bytes / (1024.0 * 1024.0 * 1024.0)
+        if (gb >= 1.0) return String.format(Locale.US, "%.2f GB", gb)
+        val mb = bytes / (1024.0 * 1024.0)
+        if (mb >= 1.0) return String.format(Locale.US, "%.1f MB", mb)
+        return "$bytes B"
     }
 
     suspend fun getModelStorageInfo(variant: ModelVariant): ModelStorageInfo = withContext(ioDispatcher) {

@@ -202,6 +202,7 @@ private fun CactusLocalChatHost(
                     viewModel.resumeModelDownload(variant)
                 },
                 onCancelModelDownload = viewModel::cancelModelDownload,
+                onDeleteModel = viewModel::deleteModel,
                 onCheckForAppUpdate = { viewModel.checkForAppUpdate(force = true) },
                 onInstallAppUpdate = {
                     ensureNotificationPermissionForBackgroundDownloads()

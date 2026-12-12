@@ -465,4 +465,35 @@ class CactusInferenceRepositoryTest {
         assertEquals("val state = uiState.collectAsState()", parsed.textBlocks[1].text)
         assertEquals(1.0f, parsed.textBlocks[1].confidence, 0.001f)
     }
+
+    @Test
+    fun ensureLlmLoadedSurfacesNativeDiagnosticErrorAndDeleteModelClearsWeights() = runTest {
+        val lifecycleOwner = TestLifecycleOwner(
+            initialState = Lifecycle.State.STARTED,
+            coroutineDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B, filename = "gemma-4-E4B-it-Q4_K_M.gguf")
+        fakeEngine.simulatedInitError = "Unsupported model format"
+
+        val repo = CactusInferenceRepository(
+            context = context,
+            engine = fakeEngine,
+            processLifecycle = lifecycleOwner.lifecycle,
+            scope = this
+        )
+
+        val errResult = repo.ensureLlmLoaded(ModelVariant.GEMMA_4_E4B, nCtx = 2048, threads = 4)
+        assertTrue(errResult is com.cactus.localchat.model.ModelLoadResult.Error)
+        val errMsg = (errResult as com.cactus.localchat.model.ModelLoadResult.Error).message
+        assertTrue("Expected filename in error message: $errMsg", errMsg.contains("gemma-4-E4B-it-Q4_K_M.gguf"))
+        assertTrue("Expected native diagnostic in error message: $errMsg", errMsg.contains("Unsupported model format"))
+
+        fakeEngine.simulatedInitError = null
+        val okResult = repo.ensureLlmLoaded(ModelVariant.GEMMA_4_E4B, nCtx = 2048, threads = 4)
+        assertTrue(okResult is com.cactus.localchat.model.ModelLoadResult.Success)
+
+        val refreshed = repo.deleteModel(ModelVariant.GEMMA_4_E4B)
+        assertFalse(refreshed.first { it.variant == ModelVariant.GEMMA_4_E4B }.isInstalled)
+        assertFalse("Active LLM handle must be destroyed before deletion", fakeEngine.destroyCalls.isEmpty())
+    }
 }

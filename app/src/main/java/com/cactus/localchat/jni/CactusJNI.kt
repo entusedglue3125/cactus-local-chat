@@ -41,6 +41,8 @@ interface CactusEngineBridge {
     ): String
 
     fun destroy(handle: Long)
+
+    fun getLastError(): String = ""
 }
 
 object CactusJNI : CactusEngineBridge {
@@ -119,6 +121,14 @@ object CactusJNI : CactusEngineBridge {
         if (!isNativeAvailable) return
         nativeDestroy(handle)
     }
+
+    override fun getLastError(): String {
+        if (!isNativeAvailable) return unavailableReason ?: ""
+        return nativeGetLastError()
+    }
+
+    @JvmStatic
+    external fun nativeGetLastError(): String
 
     @JvmStatic
     external fun nativeInit(

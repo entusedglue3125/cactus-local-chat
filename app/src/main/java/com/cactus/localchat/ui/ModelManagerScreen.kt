@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
@@ -100,6 +101,7 @@ fun ModelManagerScreen(
     onPauseModelDownload: (ModelVariant) -> Unit = {},
     onResumeModelDownload: (ModelVariant) -> Unit = {},
     onCancelModelDownload: (ModelVariant) -> Unit = {},
+    onDeleteModel: (ModelVariant) -> Unit = {},
     onCheckForAppUpdate: () -> Unit = {},
     onInstallAppUpdate: () -> Unit = {},
     onCancelAppUpdate: () -> Unit = {},
@@ -213,6 +215,7 @@ fun ModelManagerScreen(
                     onPauseDownload = { onPauseModelDownload(variant) },
                     onResumeDownload = { onResumeModelDownload(variant) },
                     onCancelDownload = { onCancelModelDownload(variant) },
+                    onDeleteClick = { onDeleteModel(variant) },
                 )
             }
 
@@ -747,6 +750,7 @@ private fun ModelCard(
     onPauseDownload: () -> Unit,
     onResumeDownload: () -> Unit,
     onCancelDownload: () -> Unit,
+    onDeleteClick: () -> Unit,
 ) {
     val isInstalled = storageInfo?.isInstalled == true
     val pathText = storageInfo?.filePath ?: "filesDir/models/${variant.dirName}"
@@ -861,6 +865,22 @@ private fun ModelCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (isInstalled && !isDownloading) {
+                    IconButton(
+                        onClick = onDeleteClick,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .testTag("delete_${variant.id}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Delete ${variant.displayName}",
+                            tint = CactusColors.SevereRed,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
                 if (variant != ModelVariant.MIRAGE) {
                     if (isActiveModel) {
                         Row(
