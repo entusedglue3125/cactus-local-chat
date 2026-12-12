@@ -13,8 +13,10 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "cactus/cactus.h"
@@ -47,12 +49,16 @@ void clear_last_error() {
 }
 
 void set_last_error(const std::string& msg) {
-    if (msg.empty()) return;
+    size_t start = msg.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return;
+    size_t end = msg.find_last_not_of(" \t\r\n");
+    std::string trimmed = msg.substr(start, end - start + 1);
+    if (trimmed.empty()) return;
     std::lock_guard<std::mutex> lock(g_error_mutex);
     if (g_last_error.empty()) {
-        g_last_error = msg;
-    } else if (g_last_error.find(msg) == std::string::npos && g_last_error.size() < 512) {
-        g_last_error += " | " + msg;
+        g_last_error = trimmed;
+    } else if (g_last_error.find(trimmed) == std::string::npos && g_last_error.size() < 512) {
+        g_last_error += " | " + trimmed;
     }
 }
 
@@ -64,7 +70,7 @@ std::string get_last_error_copy() {
 void android_llama_log_callback(enum ggml_log_level level, const char* text, void* /*user_data*/) {
     if (!text) return;
     std::string msg(text);
-    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r')) {
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r' || msg.back() == ' ' || msg.back() == '\t')) {
         msg.pop_back();
     }
     if (msg.empty()) return;
@@ -122,6 +128,8 @@ struct LlmHandle : EngineHandle {
     llama_context* ctx = nullptr;
     mtmd_context* mtmd = nullptr;
     int n_ctx = 2048;
+    int n_batch = 512;
+    bool uses_gemma4_turns = false;
     std::atomic<bool> cancel_requested{false};
 
     LlmHandle() : EngineHandle(MAGIC_LLM) {}
@@ -197,6 +205,42 @@ struct CactLlmHandle : EngineHandle {
         cact_bytes = nullptr;
     }
 };
+
+std::mutex g_handles_mutex;
+std::unordered_map<jlong, std::shared_ptr<EngineHandle>> g_handles;
+std::atomic<jlong> g_next_handle_id{1L};
+
+jlong register_handle(std::shared_ptr<EngineHandle> handle) {
+    if (!handle) return -1L;
+    jlong id = g_next_handle_id.fetch_add(1L);
+    if (id <= 0L) {
+        g_next_handle_id.store(2L);
+        id = 1L;
+    }
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
+    g_handles.emplace(id, std::move(handle));
+    return id;
+}
+
+std::shared_ptr<EngineHandle> lookup_handle(jlong id) {
+    if (id <= 0L) return nullptr;
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
+    auto it = g_handles.find(id);
+    return it != g_handles.end() ? it->second : nullptr;
+}
+
+void destroy_handle(jlong id) {
+    if (id <= 0L) return;
+    std::shared_ptr<EngineHandle> removed;
+    {
+        std::lock_guard<std::mutex> lock(g_handles_mutex);
+        auto it = g_handles.find(id);
+        if (it != g_handles.end()) {
+            removed = std::move(it->second);
+            g_handles.erase(it);
+        }
+    }
+}
 
 bool map_or_read_cact_file(
     const std::string& path,
@@ -437,9 +481,64 @@ bool decode_image_to_rgb(
     return true;
 }
 
+// Converts complete leading UTF-8 codepoints to UTF-16 and leaves any incomplete
+// trailing sequence in `pending` for the next BPE token piece.
+std::u16string pop_complete_utf8_to_utf16(std::string& pending) {
+    std::u16string out;
+    size_t i = 0;
+    const size_t n = pending.size();
+    while (i < n) {
+        uint8_t b0 = static_cast<uint8_t>(pending[i]);
+        uint32_t cp = 0;
+        size_t len = 1;
+        if (b0 < 0x80) {
+            cp = b0;
+            len = 1;
+        } else if ((b0 & 0xE0) == 0xC0) {
+            len = 2;
+            if (i + len > n) break;
+            uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+            if ((b1 & 0xC0) != 0x80) { ++i; continue; }
+            cp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+        } else if ((b0 & 0xF0) == 0xE0) {
+            len = 3;
+            if (i + len > n) break;
+            uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+            uint8_t b2 = static_cast<uint8_t>(pending[i + 2]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) { ++i; continue; }
+            cp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+        } else if ((b0 & 0xF8) == 0xF0) {
+            len = 4;
+            if (i + len > n) break;
+            uint8_t b1 = static_cast<uint8_t>(pending[i + 1]);
+            uint8_t b2 = static_cast<uint8_t>(pending[i + 2]);
+            uint8_t b3 = static_cast<uint8_t>(pending[i + 3]);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) { ++i; continue; }
+            cp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+        } else {
+            ++i;
+            continue;
+        }
+
+        if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char16_t>(cp));
+        } else if (cp <= 0x10FFFFu) {
+            cp -= 0x10000u;
+            out.push_back(static_cast<char16_t>(0xD800u + (cp >> 10)));
+            out.push_back(static_cast<char16_t>(0xDC00u + (cp & 0x3FFu)));
+        }
+        i += len;
+    }
+    pending.erase(0, i);
+    return out;
+}
+
 bool emit_token(JNIEnv* env, jobject callback, jmethodID on_token_mid, const std::string& piece) {
     if (!callback || !on_token_mid || piece.empty()) return true;
-    jstring jtok = env->NewStringUTF(piece.c_str());
+    std::string copy = piece;
+    std::u16string utf16 = pop_complete_utf8_to_utf16(copy);
+    if (utf16.empty()) return true;
+    jstring jtok = env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
     if (!jtok) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return false;
@@ -451,6 +550,65 @@ bool emit_token(JNIEnv* env, jobject callback, jmethodID on_token_mid, const std
         return false;
     }
     return cont == JNI_TRUE;
+}
+
+std::string format_gemma4_turn_prompt(const std::string& raw_prompt) {
+    if (raw_prompt.find("<|turn>") != std::string::npos) {
+        return raw_prompt;
+    }
+    std::string formatted;
+    std::string current_role;
+    std::string current_body;
+
+    auto flush_turn = [&]() {
+        if (current_role.empty()) return;
+        while (!current_body.empty() && current_body.back() == '\n') {
+            current_body.pop_back();
+        }
+        if (current_role == "model" && current_body.empty()) {
+            return;
+        }
+        formatted += "<|turn>" + current_role + "\n" + current_body + "<turn|>\n";
+        current_role.clear();
+        current_body.clear();
+    };
+
+    size_t pos = 0;
+    while (pos <= raw_prompt.size()) {
+        size_t next_nl = raw_prompt.find('\n', pos);
+        std::string line = (next_nl == std::string::npos)
+            ? raw_prompt.substr(pos)
+            : raw_prompt.substr(pos, next_nl - pos);
+
+        if (line.rfind("User:", 0) == 0) {
+            flush_turn();
+            current_role = "user";
+            current_body = line.size() > 5 && line[5] == ' ' ? line.substr(6) : line.substr(5);
+        } else if (line.rfind("Assistant:", 0) == 0) {
+            flush_turn();
+            current_role = "model";
+            current_body = line.size() > 10 && line[10] == ' ' ? line.substr(11) : line.substr(10);
+        } else if (line.rfind("System:", 0) == 0) {
+            flush_turn();
+            current_role = "system";
+            current_body = line.size() > 7 && line[7] == ' ' ? line.substr(8) : line.substr(7);
+        } else if (!current_role.empty()) {
+            if (!current_body.empty()) current_body += "\n";
+            current_body += line;
+        } else {
+            if (!current_body.empty()) current_body += "\n";
+            current_body += line;
+        }
+
+        if (next_nl == std::string::npos) break;
+        pos = next_nl + 1;
+    }
+    flush_turn();
+    if (formatted.empty()) {
+        formatted = "<|turn>user\n" + raw_prompt + "<turn|>\n";
+    }
+    formatted += "<|turn>model\n";
+    return formatted;
 }
 
 } // namespace
@@ -513,7 +671,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInit(
 
     if (!is_gguf) {
         if (ends_with_ignore_case(model_file, ".cact")) {
-            auto* cact_handle = new CactLlmHandle();
+            auto cact_handle = std::make_shared<CactLlmHandle>();
             size_t cact_size = 0;
             if (!map_or_read_cact_file(
                     model_file,
@@ -525,29 +683,25 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInit(
                     cact_handle->cact_bytes,
                     cact_size
                 )) {
-                delete cact_handle;
                 return -1L;
             }
             std::lock_guard<std::mutex> lock(g_cactus_mutex);
             g_active_cactus_ptr = nullptr;
             if (!ensure_cactus_loaded_locked(cact_handle->cact_bytes, cact_size, bounded_threads)) {
-                delete cact_handle;
                 return -1L;
             }
             int models_mask = cactus_models();
             if ((models_mask & CACTUS_TEXT) == 0) {
                 set_last_error("Archive " + basename_of(model_file) + " does not contain a text chat model (mask=" + std::to_string(models_mask) + ")");
-                delete cact_handle;
                 return -1L;
             }
             if (cactus_init("", nullptr, nullptr) < 0) {
                 const char* err = cactus_last_error();
                 set_last_error(std::string("cactus_init failed: ") + (err ? err : "unknown error"));
-                delete cact_handle;
                 return -1L;
             }
             LOGI("nativeInit: loaded .cact LLM %s (%zu bytes)", model_file.c_str(), cact_size);
-            return reinterpret_cast<jlong>(cact_handle);
+            return register_handle(cact_handle);
         }
 
         bool looks_like_text = hdr_read >= 5 && (header[0] == '<' || header[0] == '{');
@@ -618,16 +772,20 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInit(
         }
     }
 
-    auto* handle = new LlmHandle();
+    auto handle = std::make_shared<LlmHandle>();
     handle->model = model;
     handle->ctx = ctx;
     handle->mtmd = mtmd_ctx;
     handle->n_ctx = bounded_ctx;
+    handle->n_batch = static_cast<int>(cparams.n_batch);
+    const char* chat_tmpl = llama_model_chat_template(model, nullptr);
+    handle->uses_gemma4_turns = (chat_tmpl != nullptr && std::strstr(chat_tmpl, "<|turn>") != nullptr);
 
     clear_last_error();
-    LOGI("nativeInit: loaded %s (n_ctx=%d, threads=%d, mmap=%d, mtmd=%d)",
-         model_file.c_str(), bounded_ctx, bounded_threads, mmap == JNI_TRUE ? 1 : 0, mtmd_ctx != nullptr ? 1 : 0);
-    return reinterpret_cast<jlong>(handle);
+    LOGI("nativeInit: loaded %s (n_ctx=%d, n_batch=%d, threads=%d, mmap=%d, mtmd=%d, gemma4_turns=%d)",
+         model_file.c_str(), bounded_ctx, handle->n_batch, bounded_threads,
+         mmap == JNI_TRUE ? 1 : 0, mtmd_ctx != nullptr ? 1 : 0, handle->uses_gemma4_turns ? 1 : 0);
+    return register_handle(handle);
 }
 
 JNIEXPORT jint JNICALL
@@ -642,8 +800,8 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
     jint threads,
     jobject callback
 ) {
-    if (raw_handle <= 0L) return -1;
-    auto* base_handle = reinterpret_cast<EngineHandle*>(raw_handle);
+    auto base_handle = lookup_handle(raw_handle);
+    if (!base_handle) return -1;
 
     const std::string prompt = jstring_to_std(env, jprompt);
     const std::string image_path = jstring_to_std(env, jimage_path);
@@ -657,7 +815,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
     if (cb_cls) env->DeleteLocalRef(cb_cls);
 
     if (base_handle->magic == MAGIC_CACT_LLM) {
-        auto* cact_handle = static_cast<CactLlmHandle*>(base_handle);
+        auto* cact_handle = static_cast<CactLlmHandle*>(base_handle.get());
         cact_handle->cancel_requested.store(false);
         std::lock_guard<std::mutex> lock(g_cactus_mutex);
         size_t size = cact_handle->mapped_size > 0
@@ -692,10 +850,14 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
     }
 
     if (base_handle->magic != MAGIC_LLM) return -1;
-    auto* handle = static_cast<LlmHandle*>(base_handle);
+    auto* handle = static_cast<LlmHandle*>(base_handle.get());
 
     if (!handle->model || !handle->ctx) return -1;
     handle->cancel_requested.store(false);
+
+    const std::string effective_prompt = handle->uses_gemma4_turns
+        ? format_gemma4_turn_prompt(prompt)
+        : prompt;
 
     llama_set_n_threads(handle->ctx, bounded_threads, bounded_threads);
     llama_memory_clear(llama_get_memory(handle->ctx), true);
@@ -718,7 +880,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
             return -2;
         }
 
-        std::string full_prompt = prompt;
+        std::string full_prompt = effective_prompt;
         const char* marker = mtmd_default_marker();
         if (full_prompt.find(marker) == std::string::npos) {
             full_prompt = std::string(marker) + "\n" + full_prompt;
@@ -742,7 +904,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
             chunks,
             0,
             0,
-            512,
+            handle->n_batch,
             true,
             &n_past
         );
@@ -754,8 +916,8 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
     } else {
         int32_t n_prompt = -llama_tokenize(
             vocab,
-            prompt.c_str(),
-            static_cast<int32_t>(prompt.size()),
+            effective_prompt.c_str(),
+            static_cast<int32_t>(effective_prompt.size()),
             nullptr,
             0,
             true,
@@ -768,8 +930,8 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
         std::vector<llama_token> tokens(static_cast<size_t>(n_prompt));
         if (llama_tokenize(
                 vocab,
-                prompt.c_str(),
-                static_cast<int32_t>(prompt.size()),
+                effective_prompt.c_str(),
+                static_cast<int32_t>(effective_prompt.size()),
                 tokens.data(),
                 static_cast<int32_t>(tokens.size()),
                 true,
@@ -784,7 +946,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
             tokens.erase(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(drop));
         }
 
-        const int32_t batch_cap = 512;
+        const int32_t batch_cap = std::max(1, handle->n_batch);
         for (size_t offset = 0; offset < tokens.size(); offset += static_cast<size_t>(batch_cap)) {
             if (handle->cancel_requested.load()) return 0;
             int32_t n_eval = static_cast<int32_t>(
@@ -811,6 +973,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
     }
 
     int32_t n_decoded = 0;
+    std::string pending_utf8;
     while (n_decoded < bounded_max_tokens && n_past < handle->n_ctx) {
         if (handle->cancel_requested.load()) {
             break;
@@ -823,9 +986,23 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
         char buf[256];
         int32_t n_bytes = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, false);
         if (n_bytes > 0) {
-            std::string piece(buf, static_cast<size_t>(n_bytes));
-            if (!emit_token(env, callback, on_token_mid, piece)) {
-                break;
+            pending_utf8.append(buf, static_cast<size_t>(n_bytes));
+            std::u16string utf16 = pop_complete_utf8_to_utf16(pending_utf8);
+            if (!utf16.empty() && callback && on_token_mid) {
+                jstring jtok = env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
+                if (!jtok) {
+                    if (env->ExceptionCheck()) env->ExceptionClear();
+                    break;
+                }
+                jboolean cont = env->CallBooleanMethod(callback, on_token_mid, jtok);
+                env->DeleteLocalRef(jtok);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    break;
+                }
+                if (cont != JNI_TRUE) {
+                    break;
+                }
             }
         }
 
@@ -851,12 +1028,12 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeCancelGeneration(
     jclass /*clazz*/,
     jlong raw_handle
 ) {
-    if (raw_handle <= 0L) return;
-    auto* base_handle = reinterpret_cast<EngineHandle*>(raw_handle);
+    auto base_handle = lookup_handle(raw_handle);
+    if (!base_handle) return;
     if (base_handle->magic == MAGIC_LLM) {
-        static_cast<LlmHandle*>(base_handle)->cancel_requested.store(true);
+        static_cast<LlmHandle*>(base_handle.get())->cancel_requested.store(true);
     } else if (base_handle->magic == MAGIC_CACT_LLM) {
-        static_cast<CactLlmHandle*>(base_handle)->cancel_requested.store(true);
+        static_cast<CactLlmHandle*>(base_handle.get())->cancel_requested.store(true);
     }
 }
 
@@ -876,7 +1053,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInitMirage(
         return -1L;
     }
 
-    auto* handle = new MirageHandle();
+    auto handle = std::make_shared<MirageHandle>();
     const unsigned char* cact_bytes = nullptr;
     size_t file_size = 0;
     if (!map_or_read_cact_file(
@@ -889,7 +1066,6 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInitMirage(
             cact_bytes,
             file_size
         )) {
-        delete handle;
         return -1L;
     }
 
@@ -898,7 +1074,6 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInitMirage(
     g_active_cactus_ptr = nullptr;
     if (!ensure_cactus_loaded_locked(cact_bytes, file_size, bounded_threads)) {
         LOGE("nativeInitMirage: cactus_load failed: %s", get_last_error_copy().c_str());
-        delete handle;
         return -1L;
     }
 
@@ -906,13 +1081,12 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInitMirage(
     if ((models_mask & CACTUS_VISION) == 0) {
         set_last_error("Loaded Mirage archive does not expose vision capability");
         LOGE("nativeInitMirage: loaded archive does not expose CACTUS_VISION (mask=%d)", models_mask);
-        delete handle;
         return -1L;
     }
 
     clear_last_error();
     LOGI("nativeInitMirage: loaded Mirage (%zu bytes, mmap=%d)", file_size, handle->mapped_ptr != MAP_FAILED ? 1 : 0);
-    return reinterpret_cast<jlong>(handle);
+    return register_handle(handle);
 }
 
 JNIEXPORT jstring JNICALL
@@ -923,10 +1097,9 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
     jstring jimage_path,
     jint threads
 ) {
-    if (raw_handle <= 0L) return env->NewStringUTF("");
-    auto* base_handle = reinterpret_cast<EngineHandle*>(raw_handle);
-    if (base_handle->magic != MAGIC_MIRAGE) return env->NewStringUTF("");
-    auto* mirage_handle = static_cast<MirageHandle*>(base_handle);
+    auto base_handle = lookup_handle(raw_handle);
+    if (!base_handle || base_handle->magic != MAGIC_MIRAGE) return env->NewStringUTF("");
+    auto* mirage_handle = static_cast<MirageHandle*>(base_handle.get());
 
     const std::string image_path = jstring_to_std(env, jimage_path);
     if (image_path.empty()) return env->NewStringUTF("");
@@ -992,9 +1165,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeDestroy(
     jclass /*clazz*/,
     jlong raw_handle
 ) {
-    if (raw_handle <= 0L) return;
-    auto* handle = reinterpret_cast<EngineHandle*>(raw_handle);
-    delete handle;
+    destroy_handle(raw_handle);
 }
 
 } // extern "C"
