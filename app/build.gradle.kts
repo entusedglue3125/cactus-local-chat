@@ -11,8 +11,8 @@ android {
         applicationId = "com.cactus.localchat"
         minSdk = 29
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.0.8"
+        versionCode = 9
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

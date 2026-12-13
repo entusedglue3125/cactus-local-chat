@@ -29,6 +29,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.remember
+import com.cactus.localchat.ui.components.specularCardBorder
+import com.cactus.localchat.ui.components.tactileSquish
 import com.cactus.localchat.ui.state.PendingAttachment
 import com.cactus.localchat.ui.theme.CactusColors
 import java.io.File
@@ -41,14 +45,16 @@ fun OcrPreviewSheet(
     modifier: Modifier = Modifier,
 ) {
     val file = File(attachment.imagePath)
+    val clearInteraction = remember { MutableInteractionSource() }
+    val sheetShape = RoundedCornerShape(14.dp)
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
+            .specularCardBorder(sheetShape)
             .testTag("ocr_preview_sheet"),
-        shape = RoundedCornerShape(14.dp),
+        shape = sheetShape,
         color = CactusColors.Surface,
-        border = BorderStroke(1.dp, CactusColors.Outline),
     ) {
         Row(
             modifier = Modifier
@@ -124,7 +130,10 @@ fun OcrPreviewSheet(
 
             IconButton(
                 onClick = onClearAttachment,
-                modifier = Modifier.testTag("clear_attachment_button"),
+                interactionSource = clearInteraction,
+                modifier = Modifier
+                    .tactileSquish(clearInteraction)
+                    .testTag("clear_attachment_button"),
             ) {
                 Icon(
                     imageVector = Icons.Outlined.Close,

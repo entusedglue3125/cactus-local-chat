@@ -31,5 +31,12 @@ data class ChatUiState(
     val autoUpdateState: AutoUpdateState = AutoUpdateState(),
     val downloadProgress: Map<ModelVariant, ModelDownloadProgress> = emptyMap(),
     val appUpdateState: AppUpdateState = AppUpdateState(),
-    val appUpdateBannerDismissed: Boolean = false
+    val appUpdateBannerDismissed: Boolean = false,
+    val isLoadingModel: Boolean = false,
+    val modelLoadLabel: String? = null,
+    val modelReadyPulseCount: Int = 0,
+    val systemPrompt: String = "",
+    val ttftMs: Long? = null,
+    val tokensPerSec: Float = 0f,
+    val emittedTokenCount: Int = 0,
 )

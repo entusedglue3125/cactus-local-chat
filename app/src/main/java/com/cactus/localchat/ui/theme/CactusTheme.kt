@@ -1,5 +1,7 @@
 package com.cactus.localchat.ui.theme
 
+import androidx.compose.animation.core.FiniteAnimationSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -11,20 +13,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 object CactusColors {
-    val Background = Color(0xFF0D0D0F)
-    val Surface = Color(0xFF16161A)
-    val SurfaceVariant = Color(0xFF1E1E24)
-    val SurfaceElevated = Color(0xFF27272F)
-    val Outline = Color(0xFF2A2A32)
-    val OnBackground = Color(0xFFF4F4F6)
-    val OnSurfaceVariant = Color(0xFF9CA3AF)
-    val Primary = Color(0xFFE4E4E7)
-    val OnPrimary = Color(0xFF0D0D0F)
-    val PrimaryContainer = Color(0xFF27272F)
-    val OnPrimaryContainer = Color(0xFFE4E4E7)
+    val Background = Color(0xFF0A0A0A)
+    val Surface = Color(0xFF141414)
+    val SurfaceVariant = Color(0xFF1A1A1A)
+    val SurfaceElevated = Color(0xFF202022)
+    val Outline = Color(0xFF28282B)
+    val SpecularBorder = Color.White.copy(alpha = 0.08f)
+    val OnBackground = Color(0xFFF5F5F7)
+    val OnSurfaceVariant = Color(0xFF9E9EA6)
+    val Primary = Color(0xFFEDEDEF)
+    val OnPrimary = Color(0xFF0A0A0A)
+    val PrimaryContainer = Color(0xFF222225)
+    val OnPrimaryContainer = Color(0xFFEDEDEF)
 
-    val CodeBackground = Color(0xFF111115)
-    val CodeHeaderBackground = Color(0xFF19191F)
+    val CodeBackground = Color(0xFF101012)
+    val CodeHeaderBackground = Color(0xFF18181B)
     val SyntaxKeyword = Color(0xFF7DD3FC)
     val SyntaxString = Color(0xFF86EFAC)
     val SyntaxNumber = Color(0xFFFCD34D)
@@ -139,5 +142,23 @@ fun CactusTheme(
         colorScheme = CactusDarkColorScheme,
         typography = CactusTypography,
         content = content,
+    )
+}
+
+/**
+ * Shared physics-based motion tokens for 60/120fps GPU-composited micro-interactions.
+ */
+object CactusMotion {
+    const val SpringStiffness: Float = 350f
+    const val SpringDampingRatio: Float = 0.75f
+    const val PressedScale: Float = 0.96f
+    const val TokenFadeMs: Int = 80
+    const val MorphMs: Int = 180
+    const val CopyMorphMs: Int = 150
+    const val HapticTickThrottleMs: Long = 120L
+
+    fun <T> uiSpring(): FiniteAnimationSpec<T> = spring(
+        dampingRatio = SpringDampingRatio,
+        stiffness = SpringStiffness,
     )
 }

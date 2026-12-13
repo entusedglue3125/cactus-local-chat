@@ -345,8 +345,130 @@ class ComposeScreensUiTest {
         assertEquals(false, autoUnloadChanged)
 
         composeRule.onNode(lazyListMatcher).performScrollToNode(hasTestTag("toggle_thermal_throttling"))
-        composeRule.onNodeWithTag("toggle_thermal_throttling").assertIsDisplayed().performClick()
+        composeRule.onNode(hasTestTag("toggle_thermal_throttling")).assertIsDisplayed().performClick()
         assertEquals(false, thermalThrottlingChanged)
+    }
+
+    @Test
+    fun chatScreenRendersBreathingIndicatorModelLoadBarAndModalSheets() {
+        var selectedModel: ModelVariant? = null
+        var updatedPrompt: String? = null
+        var regeneratedCount = 0
+
+        val streamingUiState = ChatUiState(
+            activeModel = ModelVariant.GEMMA_4_E4B,
+            isLoadingModel = true,
+            modelLoadLabel = "Warming Gemma 4 E4B into RAM...",
+            isGenerating = true,
+            tokensPerSec = 18.4f,
+            ttftMs = 140L,
+            messages = listOf(
+                ChatMessage(
+                    id = "m-user",
+                    role = MessageRole.USER,
+                    content = "Hello"
+                ),
+                ChatMessage(
+                    id = "m-assistant",
+                    role = MessageRole.ASSISTANT,
+                    content = "",
+                    modelLabel = "Gemma 4 E4B",
+                    isStreaming = true
+                )
+            )
+        )
+
+        composeRule.setContent {
+            CactusTheme {
+                ChatScreen(
+                    uiState = streamingUiState,
+                    onToggleModelMode = {},
+                    onOpenModelManager = {},
+                    onDismissMissingModelError = {},
+                    onAttachImageFromCamera = {},
+                    onAttachImageFromGallery = {},
+                    onToggleDeepDocumentOcr = {},
+                    onClearAttachment = {},
+                    onSendMessage = {},
+                    onStopGeneration = {},
+                    onSelectModel = { selectedModel = it },
+                    onUpdateSystemPrompt = { updatedPrompt = it },
+                    onRegenerateLastResponse = { regeneratedCount++ }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("model_load_bar").assertIsDisplayed()
+        composeRule.onNodeWithTag("breathing_inference_indicator").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("model_switcher_button").performClick()
+        composeRule.onNodeWithTag("model_switcher_sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("switcher_option_GEMMA_4_E2B").performClick()
+        assertEquals(ModelVariant.GEMMA_4_E2B, selectedModel)
+
+        composeRule.onNodeWithTag("system_prompt_button").performClick()
+        composeRule.onNodeWithTag("system_prompt_sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("system_prompt_input").performTextInput("Be concise.")
+        composeRule.onNodeWithTag("save_system_prompt_button").performClick()
+        assertEquals("Be concise.", updatedPrompt)
+
+        composeRule.onNodeWithTag("thermal_ram_indicator").performClick()
+        composeRule.onNodeWithTag("hardware_telemetry_sheet").assertIsDisplayed()
+        composeRule.onNodeWithText("18.4 tok/s").assertIsDisplayed()
+        composeRule.onNodeWithText("140 ms").assertIsDisplayed()
+    }
+
+    @Test
+    fun chatScreenShowsRegenerateAndCopyButtonMorphsToCopied() {
+        var regeneratedCount = 0
+        val completedUiState = ChatUiState(
+            activeModel = ModelVariant.GEMMA_4_E4B,
+            isGenerating = false,
+            tokensPerSec = 14.2f,
+            ttftMs = 95L,
+            messages = listOf(
+                ChatMessage(
+                    id = "m-user-2",
+                    role = MessageRole.USER,
+                    content = "Show code"
+                ),
+                ChatMessage(
+                    id = "m-assistant-2",
+                    role = MessageRole.ASSISTANT,
+                    content = "Here is code:\n\n```kotlin\nval x = 1\n```",
+                    modelLabel = "Gemma 4 E4B",
+                    isStreaming = false
+                )
+            )
+        )
+
+        composeRule.setContent {
+            CactusTheme {
+                ChatScreen(
+                    uiState = completedUiState,
+                    onToggleModelMode = {},
+                    onOpenModelManager = {},
+                    onDismissMissingModelError = {},
+                    onAttachImageFromCamera = {},
+                    onAttachImageFromGallery = {},
+                    onToggleDeepDocumentOcr = {},
+                    onClearAttachment = {},
+                    onSendMessage = {},
+                    onStopGeneration = {},
+                    onRegenerateLastResponse = { regeneratedCount++ }
+                )
+            }
+        }
+
+        composeRule.onNode(lazyListMatcher).performScrollToIndex(1)
+        composeRule.waitUntil(timeoutMillis = 3_000L) {
+            composeRule.onAllNodes(hasTestTag("copy_code_button")).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("regenerate_button").assertIsDisplayed().performClick()
+        assertEquals(1, regeneratedCount)
+
+        composeRule.onNodeWithTag("copy_code_button").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("Copied").assertIsDisplayed()
     }
 
     @Test

@@ -192,6 +192,13 @@ class ChatViewModel(
             val nCtx = effectiveContextLimit(isOcrMode)
             val effectiveThreads = thermal.effectiveThreads(stateSnapshot.config.cpuThreads)
 
+            _uiState.update { state ->
+                state.copy(
+                    isLoadingModel = true,
+                    modelLoadLabel = "Warming ${stateSnapshot.activeModel.displayName} into RAM..."
+                )
+            }
+
             val loadResult = withContext(ioDispatcher) {
                 repository.ensureLlmLoaded(
                     variant = stateSnapshot.activeModel,
@@ -204,6 +211,8 @@ class ChatViewModel(
                 is ModelLoadResult.MissingModel -> {
                     _uiState.update { state ->
                         state.copy(
+                            isLoadingModel = false,
+                            modelLoadLabel = null,
                             missingModelError = MissingModelError(
                                 variant = loadResult.variant,
                                 expectedDir = loadResult.expectedDir,
@@ -214,17 +223,28 @@ class ChatViewModel(
                 }
                 is ModelLoadResult.NativeUnavailable -> {
                     _uiState.update { state ->
-                        state.copy(statusMessage = loadResult.reason)
+                        state.copy(
+                            isLoadingModel = false,
+                            modelLoadLabel = null,
+                            statusMessage = loadResult.reason
+                        )
                     }
                 }
                 is ModelLoadResult.Error -> {
                     _uiState.update { state ->
-                        state.copy(statusMessage = loadResult.message)
+                        state.copy(
+                            isLoadingModel = false,
+                            modelLoadLabel = null,
+                            statusMessage = loadResult.message
+                        )
                     }
                 }
                 is ModelLoadResult.Success -> {
                     _uiState.update { state ->
                         state.copy(
+                            isLoadingModel = false,
+                            modelLoadLabel = null,
+                            modelReadyPulseCount = state.modelReadyPulseCount + 1,
                             missingModelError = null,
                             statusMessage = if (state.statusMessage == ThermalBatteryGuard.COOLING_DOWN_BANNER) {
                                 state.statusMessage
@@ -300,14 +320,8 @@ class ChatViewModel(
             return
         }
 
-        val isOcrMode = attachment != null
         val useDeepDoc = attachment?.deepDocumentOcr == true
-        val nCtx = effectiveContextLimit(isOcrMode)
-        val effectiveThreads = thermal.effectiveThreads(stateSnapshot.config.cpuThreads)
-        val targetModel = if (useDeepDoc) ModelVariant.GEMMA_4_E4B else stateSnapshot.activeModel
-
         val userMessageId = UUID.randomUUID().toString()
-        val assistantMessageId = UUID.randomUUID().toString()
         val userContent = trimmedText.ifEmpty { "Analyze attached image." }
         val userMessage = ChatMessage(
             id = userMessageId,
@@ -323,9 +337,84 @@ class ChatViewModel(
                 pendingAttachment = null,
                 missingModelError = null,
                 statusMessage = null,
-                isGenerating = true
+                isGenerating = true,
+                ttftMs = null,
+                tokensPerSec = 0f,
+                emittedTokenCount = 0
             )
         }
+
+        launchGenerationTurn(
+            userMessageId = userMessageId,
+            imagePath = attachment?.imagePath,
+            useDeepDoc = useDeepDoc,
+            existingMirageOcr = null,
+            activeModel = stateSnapshot.activeModel,
+            temperature = stateSnapshot.config.temperature,
+            configuredThreads = stateSnapshot.config.cpuThreads,
+            systemPrompt = stateSnapshot.systemPrompt
+        )
+    }
+
+    fun regenerateLastResponse() {
+        val stateSnapshot = _uiState.value
+        if (stateSnapshot.isGenerating) return
+        val lastUserIndex = stateSnapshot.messages.indexOfLast { it.role == MessageRole.USER }
+        if (lastUserIndex < 0) return
+
+        val thermal = thermalGuard.state.value
+        if (thermal.shouldPauseGeneration || thermal.shouldUnloadModels) {
+            _uiState.update { state ->
+                state.copy(
+                    thermalState = thermal,
+                    statusMessage = thermal.statusBannerMessage ?: ThermalBatteryGuard.COOLING_DOWN_BANNER
+                )
+            }
+            return
+        }
+
+        val lastUserMsg = stateSnapshot.messages[lastUserIndex]
+        val retainedMessages = stateSnapshot.messages.take(lastUserIndex + 1)
+        _uiState.update { state ->
+            state.copy(
+                messages = retainedMessages,
+                missingModelError = null,
+                statusMessage = null,
+                isGenerating = true,
+                ttftMs = null,
+                tokensPerSec = 0f,
+                emittedTokenCount = 0
+            )
+        }
+
+        launchGenerationTurn(
+            userMessageId = lastUserMsg.id,
+            imagePath = lastUserMsg.imagePath,
+            useDeepDoc = lastUserMsg.usedDeepDocumentOcr,
+            existingMirageOcr = lastUserMsg.mirageOcrResult,
+            activeModel = stateSnapshot.activeModel,
+            temperature = stateSnapshot.config.temperature,
+            configuredThreads = stateSnapshot.config.cpuThreads,
+            systemPrompt = stateSnapshot.systemPrompt
+        )
+    }
+
+    private fun launchGenerationTurn(
+        userMessageId: String,
+        imagePath: String?,
+        useDeepDoc: Boolean,
+        existingMirageOcr: com.cactus.localchat.model.MirageOcrResult?,
+        activeModel: ModelVariant,
+        temperature: Float,
+        configuredThreads: Int,
+        systemPrompt: String
+    ) {
+        val thermal = thermalGuard.state.value
+        val isOcrMode = imagePath != null
+        val nCtx = effectiveContextLimit(isOcrMode)
+        val effectiveThreads = thermal.effectiveThreads(configuredThreads)
+        val targetModel = if (useDeepDoc) ModelVariant.GEMMA_4_E4B else activeModel
+        val assistantMessageId = UUID.randomUUID().toString()
 
         val myGenerationId = ++activeGenerationId
         generationJob = viewModelScope.launch {
@@ -336,7 +425,7 @@ class ChatViewModel(
                 usedDeepDocumentOcr = useDeepDoc,
                 modelLabel = targetModel.displayName,
                 isStreaming = true,
-                pausedReason = if (attachment != null && !useDeepDoc) {
+                pausedReason = if (imagePath != null && !useDeepDoc && existingMirageOcr == null) {
                     "Mirage analyzing image..."
                 } else {
                     null
@@ -346,16 +435,15 @@ class ChatViewModel(
             _uiState.update { state ->
                 state.copy(messages = state.messages + assistantPlaceholder)
             }
-            var extractedMirageOcr: com.cactus.localchat.model.MirageOcrResult? = null
+            var extractedMirageOcr: com.cactus.localchat.model.MirageOcrResult? = existingMirageOcr
             try {
                 val ocrContext: String?
                 val streamImagePath: String?
 
-                if (attachment != null && !useDeepDoc) {
-                    val ocrResult = withContext(ioDispatcher) {
-                        repository.runMirageOcr(attachment.imagePath, effectiveThreads)
-                    }
-                    val parsedOcr = ocrResult.getOrElse { error -> throw error }
+                if (imagePath != null && !useDeepDoc) {
+                    val parsedOcr = existingMirageOcr ?: withContext(ioDispatcher) {
+                        repository.runMirageOcr(imagePath, effectiveThreads)
+                    }.getOrElse { error -> throw error }
                     extractedMirageOcr = parsedOcr
                     _uiState.update { state ->
                         state.copy(
@@ -373,15 +461,16 @@ class ChatViewModel(
                     // Pass compact Mirage summary (scene + objects + text blocks) to Gemma 4 without bbox JSON noise.
                     ocrContext = repository.formatOcrContext(parsedOcr, compact = true)
                     streamImagePath = null
-                } else if (attachment != null) {
+                } else if (imagePath != null) {
                     ocrContext = null
-                    streamImagePath = attachment.imagePath
+                    streamImagePath = imagePath
                 } else {
                     ocrContext = null
                     streamImagePath = null
                 }
 
-                val historyBudget = (nCtx - (ocrContext?.let(::estimateMessageTokens) ?: 0))
+                val systemTokens = if (systemPrompt.isNotBlank()) estimateMessageTokens(systemPrompt) else 0
+                val historyBudget = (nCtx - (ocrContext?.let(::estimateMessageTokens) ?: 0) - systemTokens)
                     .coerceAtLeast(MIN_HISTORY_TOKEN_BUDGET + DEFAULT_RESERVED_RESPONSE_TOKENS)
                 val historyForPrompt = trimConversationHistory(
                     messages = _uiState.value.messages.filterNot { it.id == assistantMessageId },
@@ -390,23 +479,43 @@ class ChatViewModel(
                 val prompt = buildPrompt(
                     trimmedMessages = historyForPrompt,
                     activeTurnId = userMessageId,
-                    ocrContext = ocrContext
+                    ocrContext = ocrContext,
+                    systemPrompt = systemPrompt
                 )
 
                 val contentBuilder = StringBuilder()
+                val prefillStartNs = System.nanoTime()
+                var firstTokenNs = 0L
+                var tokenCount = 0
                 repository.generateStream(
                     variant = targetModel,
                     prompt = prompt,
                     imagePath = streamImagePath,
                     nCtx = nCtx,
-                    temperature = stateSnapshot.config.temperature,
+                    temperature = temperature,
                     threads = effectiveThreads,
                     interTokenDelayMsProvider = { thermalGuard.state.value.interTokenDelayMs }
                 ).collect { token ->
+                    val nowNs = System.nanoTime()
+                    if (tokenCount == 0) {
+                        firstTokenNs = nowNs
+                    }
+                    tokenCount += 1
+                    val ttftMs = ((firstTokenNs - prefillStartNs) / 1_000_000L).coerceAtLeast(1L)
+                    val elapsedSec = ((nowNs - firstTokenNs) / 1_000_000_000f).coerceAtLeast(0.05f)
+                    val liveTokPerSec = if (tokenCount <= 1) {
+                        (1000f / ttftMs.coerceAtLeast(20L)).coerceIn(0.5f, 120f)
+                    } else {
+                        (tokenCount / elapsedSec).coerceIn(0.5f, 120f)
+                    }
+
                     contentBuilder.append(token)
                     val accumulated = contentBuilder.toString()
                     _uiState.update { state ->
                         state.copy(
+                            ttftMs = ttftMs,
+                            tokensPerSec = liveTokPerSec,
+                            emittedTokenCount = tokenCount,
                             messages = state.messages.map { msg ->
                                 if (msg.id == assistantMessageId) {
                                     msg.copy(content = accumulated, pausedReason = null)
@@ -586,6 +695,12 @@ class ChatViewModel(
     fun dismissMissingModelError() {
         _uiState.update { state ->
             state.copy(missingModelError = null)
+        }
+    }
+
+    fun updateSystemPrompt(prompt: String) {
+        _uiState.update { state ->
+            state.copy(systemPrompt = prompt)
         }
     }
 
@@ -874,9 +989,13 @@ class ChatViewModel(
     private fun buildPrompt(
         trimmedMessages: List<ChatMessage>,
         activeTurnId: String,
-        ocrContext: String?
+        ocrContext: String?,
+        systemPrompt: String = ""
     ): String {
         return buildString {
+            if (systemPrompt.isNotBlank()) {
+                appendLine("System: ${systemPrompt.trim()}")
+            }
             trimmedMessages.forEachIndexed { index, message ->
                 if (index > 0) appendLine()
                 val roleLabel = when (message.role) {

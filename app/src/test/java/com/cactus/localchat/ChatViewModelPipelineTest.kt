@@ -465,4 +465,39 @@ class ChatViewModelPipelineTest {
         assertTrue(assistantMsg.content.contains("Amount Due: $99.00"))
         assertTrue(assistantMsg.content.contains("returned an empty response"))
     }
+
+    @Test
+    fun systemPromptTelemetryCountersWarmupPulseAndRegenerateWork() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+        fakeEngine.tokensToEmit = listOf("First ", "draft ", "reply.")
+
+        val vm = createViewModel(this)
+        vm.onChatSessionOpened()
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isLoadingModel && vm.uiState.value.modelReadyPulseCount > 0
+        }
+        assertEquals(1, vm.uiState.value.modelReadyPulseCount)
+
+        vm.updateSystemPrompt("Always respond in uppercase.")
+        vm.sendMessage("Ping")
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && !it.isStreaming }
+        }
+
+        val firstPrompt = fakeEngine.generateCalls.last().prompt
+        assertTrue(firstPrompt.startsWith("System: Always respond in uppercase."))
+        assertNotNull(vm.uiState.value.ttftMs)
+        assertTrue(vm.uiState.value.tokensPerSec > 0f)
+        assertEquals(3, vm.uiState.value.emittedTokenCount)
+
+        fakeEngine.tokensToEmit = listOf("REGENERATED.")
+        vm.regenerateLastResponse()
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.lastOrNull()?.content == "REGENERATED."
+        }
+        assertEquals(2, vm.uiState.value.messages.size)
+        assertEquals("REGENERATED.", vm.uiState.value.messages.last().content)
+    }
 }

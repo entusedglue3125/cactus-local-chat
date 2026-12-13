@@ -1,7 +1,15 @@
 package com.cactus.localchat.ui.components
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -41,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cactus.localchat.ui.theme.CactusColors
+import com.cactus.localchat.ui.theme.CactusMotion
 import com.mikepenz.markdown.compose.components.markdownComponents
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
@@ -97,7 +106,7 @@ fun CactusMarkdownText(
                 )
             },
         ),
-        modifier = modifier,
+        modifier = modifier.animateContentSize(animationSpec = CactusMotion.uiSpring()),
     )
 }
 
@@ -109,6 +118,7 @@ fun SyntaxHighlightedCodeCard(
 ) {
     val clipboardManager = LocalClipboardManager.current
     var copied by remember(code) { mutableStateOf(false) }
+    val copyInteractionSource = remember { MutableInteractionSource() }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -121,13 +131,15 @@ fun SyntaxHighlightedCodeCard(
         highlightCode(code, language)
     }
 
+    val cardShape = RoundedCornerShape(12.dp)
     Surface(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        shape = RoundedCornerShape(12.dp),
+            .padding(vertical = 6.dp)
+            .animateContentSize(animationSpec = CactusMotion.uiSpring())
+            .specularCardBorder(shape = cardShape),
+        shape = cardShape,
         color = CactusColors.CodeBackground,
-        border = BorderStroke(1.dp, CactusColors.Outline),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             Surface(
@@ -153,21 +165,36 @@ fun SyntaxHighlightedCodeCard(
                             clipboardManager.setText(AnnotatedString(code))
                             copied = true
                         },
-                        modifier = Modifier.testTag("copy_code_button"),
+                        interactionSource = copyInteractionSource,
+                        modifier = Modifier
+                            .tactileSquish(copyInteractionSource)
+                            .testTag("copy_code_button"),
                     ) {
-                        Icon(
-                            imageVector = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
-                            contentDescription = if (copied) "Copied" else "Copy",
-                            tint = if (copied) CactusColors.StatusInstalled else CactusColors.Primary,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (copied) "Copied" else "Copy",
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                color = if (copied) CactusColors.StatusInstalled else CactusColors.Primary,
-                            ),
-                        )
+                        AnimatedContent(
+                            targetState = copied,
+                            transitionSpec = {
+                                val fade = tween<Float>(durationMillis = CactusMotion.CopyMorphMs)
+                                (fadeIn(fade) + scaleIn(initialScale = 0.85f, animationSpec = fade)) togetherWith
+                                    (fadeOut(fade) + scaleOut(targetScale = 0.85f, animationSpec = fade))
+                            },
+                            label = "copy_icon_morph",
+                        ) { isCopied ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = if (isCopied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                                    contentDescription = if (isCopied) "Copied" else "Copy",
+                                    tint = if (isCopied) CactusColors.StatusInstalled else CactusColors.Primary,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isCopied) "Copied" else "Copy",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        color = if (isCopied) CactusColors.StatusInstalled else CactusColors.Primary,
+                                    ),
+                                )
+                            }
+                        }
                     }
                 }
             }

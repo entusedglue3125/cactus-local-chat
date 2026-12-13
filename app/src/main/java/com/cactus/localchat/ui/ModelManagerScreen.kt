@@ -1,6 +1,7 @@
 package com.cactus.localchat.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -73,8 +74,10 @@ import com.cactus.localchat.model.ModelDownloadProgress
 import com.cactus.localchat.model.ModelDownloadStatus
 import com.cactus.localchat.model.ModelStorageInfo
 import com.cactus.localchat.model.ModelVariant
+import com.cactus.localchat.ui.components.specularCardBorder
 import com.cactus.localchat.ui.state.ChatUiState
 import com.cactus.localchat.ui.theme.CactusColors
+import com.cactus.localchat.ui.theme.CactusMotion
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -770,14 +773,17 @@ private fun ModelCard(
     val isPaused = downloadProgress?.status == ModelDownloadStatus.PAUSED
     val panelVisible = showDownloadPanel || isDownloading || isPaused || downloadProgress?.status == ModelDownloadStatus.ERROR
 
+    val cardShape = RoundedCornerShape(14.dp)
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = cardShape,
         color = CactusColors.Surface,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isActiveModel) CactusColors.Primary.copy(alpha = 0.45f) else CactusColors.Outline,
-        ),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(animationSpec = CactusMotion.uiSpring())
+            .specularCardBorder(
+                shape = cardShape,
+                topHighlightAlpha = if (isActiveModel) 0.18f else 0.08f,
+            ),
     ) {
         Column(
             modifier = Modifier

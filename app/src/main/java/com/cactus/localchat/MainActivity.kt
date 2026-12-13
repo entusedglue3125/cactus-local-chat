@@ -170,6 +170,10 @@ private fun CactusLocalChatHost(
                     viewModel.installAppUpdate()
                 },
                 onDismissAppUpdateBanner = viewModel::dismissAppUpdateBanner,
+                onSelectModel = viewModel::selectModelVariant,
+                onUpdateSystemPrompt = viewModel::updateSystemPrompt,
+                onRegenerateLastResponse = viewModel::regenerateLastResponse,
+                onUpdateCpuThreads = viewModel::updateCpuThreads,
             )
         }
 
