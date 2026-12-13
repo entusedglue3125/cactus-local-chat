@@ -523,6 +523,74 @@ class ComposeScreensUiTest {
     }
 
     @Test
+    fun chatScreenRendersYoloMaskOverlayWhatItIsStripAndInspectorDialog() {
+        val annotatedResult = MirageOcrResult(
+            sceneDescription = "Coffee cup beside laptop",
+            objects = listOf("laptop", "cup"),
+            detectedObjects = listOf(
+                com.cactus.localchat.model.MirageDetectedObject(
+                    id = 1,
+                    name = "laptop",
+                    description = "silver laptop",
+                    confidence = 0.94f,
+                    boundingBox = com.cactus.localchat.model.OcrBoundingBox(100f, 150f, 800f, 700f),
+                    hasMask = true,
+                    polygonCount = 1,
+                    maskPolygons = listOf(
+                        listOf(
+                            com.cactus.localchat.model.MiragePoint(100f, 150f),
+                            com.cactus.localchat.model.MiragePoint(800f, 150f),
+                            com.cactus.localchat.model.MiragePoint(800f, 700f),
+                        )
+                    )
+                )
+            ),
+            textBlocks = listOf(
+                OcrTextBlock(
+                    text = "CAPPUCCINO",
+                    confidence = 0.92f,
+                    boundingBox = com.cactus.localchat.model.OcrBoundingBox(50f, 50f, 300f, 110f)
+                )
+            ),
+            rawJson = "{}"
+        )
+
+        val uiState = ChatUiState(
+            messages = listOf(
+                ChatMessage(
+                    id = "yolo-msg-1",
+                    role = MessageRole.USER,
+                    content = "What is this?",
+                    imagePath = "/tmp/fake_yolo.jpg",
+                    mirageOcrResult = annotatedResult
+                )
+            )
+        )
+
+        composeRule.setContent {
+            CactusTheme {
+                ChatScreen(
+                    uiState = uiState,
+                    onToggleModelMode = {},
+                    onOpenModelManager = {},
+                    onDismissMissingModelError = {},
+                    onAttachImageFromCamera = {},
+                    onAttachImageFromGallery = {},
+                    onToggleDeepDocumentOcr = {},
+                    onClearAttachment = {},
+                    onSendMessage = {},
+                    onStopGeneration = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("message_yolo_overlay").assertIsDisplayed()
+        composeRule.onNodeWithTag("what_it_is_strip").assertIsDisplayed()
+        composeRule.onNodeWithTag("open_yolo_inspector").assertIsDisplayed().performClick()
+        composeRule.onNodeWithTag("yolo_inspector_dialog").assertIsDisplayed()
+    }
+
+    @Test
     fun zeroEmojisExistInUiStringsAndMainSourceFiles() {
         val projectDir = resolveProjectDir()
         val filesToScan = mutableListOf<File>()

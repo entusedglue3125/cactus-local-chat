@@ -2,21 +2,27 @@ package com.cactus.localchat.ui.components
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,6 +32,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.Button
@@ -42,15 +49,22 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -58,10 +72,14 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cactus.localchat.R
+import com.cactus.localchat.model.MirageOcrResult
 import com.cactus.localchat.model.MirageTaskConfig
 import com.cactus.localchat.model.MirageTaskMode
 import com.cactus.localchat.ui.theme.CactusColors
+import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun CameraCaptureDialog(
@@ -71,9 +89,11 @@ fun CameraCaptureDialog(
     deepDocumentOcr: Boolean = false,
     onUpdateMirageConfig: (MirageTaskConfig) -> Unit = {},
     onToggleDeepDocumentOcr: (Boolean) -> Unit = {},
+    onAnalyzeLiveFrame: (suspend (ByteArray, Int, Int, MirageTaskConfig) -> MirageOcrResult?)? = null,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val coroutineScope = rememberCoroutineScope()
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -85,6 +105,17 @@ fun CameraCaptureDialog(
     }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var isCapturing by remember { mutableStateOf(false) }
+    var liveMaskingEnabled by remember { mutableStateOf(onAnalyzeLiveFrame != null) }
+    var liveResult by remember { mutableStateOf<MirageOcrResult?>(null) }
+    var liveFrameWidth by remember { mutableIntStateOf(448) }
+    var liveFrameHeight by remember { mutableIntStateOf(448) }
+
+    val currentLiveMasking by rememberUpdatedState(liveMaskingEnabled)
+    val currentConfig by rememberUpdatedState(mirageConfig)
+    val currentAnalyzerCallback by rememberUpdatedState(onAnalyzeLiveFrame)
+    val isLiveInferenceBusy = remember { AtomicBoolean(false) }
+    val lastAnalyzedMs = remember { mutableLongStateOf(0L) }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -103,12 +134,58 @@ fun CameraCaptureDialog(
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .build()
     }
+    val imageAnalysis = remember {
+        ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+            .build()
+    }
 
     var boundCameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(imageAnalysis) {
+        imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+            val callback = currentAnalyzerCallback
+            val enabled = currentLiveMasking
+            val nowMs = System.currentTimeMillis()
+            if (!enabled || callback == null ||
+                (nowMs - lastAnalyzedMs.longValue) < 350L ||
+                !isLiveInferenceBusy.compareAndSet(false, true)
+            ) {
+                imageProxy.close()
+                return@setAnalyzer
+            }
+
+            val rgbFrame = extractUprightRgbFrame(imageProxy, maxEdge = 448)
+            imageProxy.close()
+            if (rgbFrame == null) {
+                isLiveInferenceBusy.set(false)
+                return@setAnalyzer
+            }
+            lastAnalyzedMs.longValue = System.currentTimeMillis()
+
+            coroutineScope.launch {
+                try {
+                    val result = callback(
+                        rgbFrame.rgbBytes,
+                        rgbFrame.width,
+                        rgbFrame.height,
+                        currentConfig,
+                    )
+                    if (result != null && currentLiveMasking) {
+                        liveFrameWidth = rgbFrame.width
+                        liveFrameHeight = rgbFrame.height
+                        liveResult = result
+                    }
+                } finally {
+                    isLiveInferenceBusy.set(false)
+                }
+            }
+        }
         onDispose {
-            boundCameraProvider?.unbindAll()
+            imageAnalysis.clearAnalyzer()
+            runCatching { boundCameraProvider?.unbindAll() }
+            analysisExecutor.shutdownNow()
         }
     }
 
@@ -117,17 +194,17 @@ fun CameraCaptureDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(
+            color = CactusColors.Background,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.dp, CactusColors.Outline),
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
-            shape = RoundedCornerShape(16.dp),
-            color = CactusColors.Surface,
-            border = BorderStroke(1.dp, CactusColors.Outline),
+                .padding(14.dp),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(16.dp),
+                    .padding(14.dp),
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -135,19 +212,53 @@ fun CameraCaptureDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "Capture for Local OCR",
+                        text = "Capture & Live Vision",
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Outlined.Close,
-                            contentDescription = "Close camera",
-                            tint = CactusColors.OnSurfaceVariant,
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (onAnalyzeLiveFrame != null) {
+                            FilterChip(
+                                selected = liveMaskingEnabled,
+                                onClick = {
+                                    liveMaskingEnabled = !liveMaskingEnabled
+                                    if (!liveMaskingEnabled) liveResult = null
+                                },
+                                label = {
+                                    Text(
+                                        text = if (liveMaskingEnabled) "Live Masking ON" else "Live Masking",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = CactusColors.SurfaceVariant,
+                                    labelColor = CactusColors.OnSurfaceVariant,
+                                    selectedContainerColor = CactusColors.PrimaryContainer,
+                                    selectedLabelColor = CactusColors.Primary,
+                                ),
+                                modifier = Modifier.testTag("camera_live_masking_toggle"),
+                            )
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Close camera",
+                                tint = CactusColors.OnSurfaceVariant,
+                            )
+                        }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
                 if (!hasCameraPermission) {
                     Surface(
@@ -188,13 +299,16 @@ fun CameraCaptureDialog(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(360.dp)
-                            .clip(RoundedCornerShape(12.dp)),
+                            .aspectRatio(3f / 4f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black),
                         contentAlignment = Alignment.Center,
                     ) {
                         AndroidView(
                             factory = { viewContext ->
-                                val previewView = PreviewView(viewContext)
+                                val previewView = PreviewView(viewContext).apply {
+                                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                                }
                                 val cameraProviderFuture = ProcessCameraProvider.getInstance(viewContext)
                                 cameraProviderFuture.addListener(
                                     {
@@ -210,6 +324,7 @@ fun CameraCaptureDialog(
                                                 CameraSelector.DEFAULT_BACK_CAMERA,
                                                 preview,
                                                 imageCapture,
+                                                imageAnalysis,
                                             )
                                         }.onFailure { throwable ->
                                             cameraError = throwable.message ?: "Camera unavailable on this device."
@@ -221,6 +336,84 @@ fun CameraCaptureDialog(
                             },
                             modifier = Modifier.fillMaxSize(),
                         )
+
+                        if (liveMaskingEnabled) {
+                            YoloMaskOverlay(
+                                result = liveResult,
+                                showBoxes = true,
+                                showMasks = true,
+                                showOcrRegions = true,
+                                sourceWidth = liveFrameWidth,
+                                sourceHeight = liveFrameHeight,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("camera_live_mask_overlay"),
+                            )
+                        }
+
+                        // Real-time "What it is" live identification HUD
+                        val activeLive = liveResult
+                        if (liveMaskingEnabled && activeLive != null) {
+                            Surface(
+                                color = CactusColors.Background.copy(alpha = 0.84f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .padding(8.dp)
+                                    .specularCardBorder(RoundedCornerShape(10.dp))
+                                    .testTag("camera_live_what_it_is_hud"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    if (activeLive.sceneDescription.isNotBlank()) {
+                                        Text(
+                                            text = "What it is: ${activeLive.sceneDescription}",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                color = CactusColors.OnBackground,
+                                            ),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (activeLive.detectedObjects.isNotEmpty()) {
+                                        val objLine = activeLive.detectedObjects.take(5).joinToString(" • ") { obj ->
+                                            val pct = if (obj.confidence > 0f) " ${(obj.confidence * 100).toInt()}%" else ""
+                                            val desc = obj.description.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                                            "${obj.name}$pct$desc"
+                                        }
+                                        Text(
+                                            text = objLine,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                color = CactusColors.Primary,
+                                            ),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (activeLive.textBlocks.isNotEmpty()) {
+                                        val ocrLine = activeLive.textBlocks
+                                            .mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
+                                            .take(3)
+                                            .joinToString(" | ")
+                                        if (ocrLine.isNotEmpty()) {
+                                            Text(
+                                                text = "OCR: $ocrLine",
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = Color(0xFF67E8F9),
+                                                ),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         if (cameraError != null) {
                             Surface(
@@ -309,7 +502,7 @@ fun CameraCaptureDialog(
                         )
                     }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -362,4 +555,53 @@ fun CameraCaptureDialog(
             }
         }
     }
+}
+
+private data class UprightRgbFrame(
+    val rgbBytes: ByteArray,
+    val width: Int,
+    val height: Int,
+)
+
+private fun extractUprightRgbFrame(imageProxy: ImageProxy, maxEdge: Int): UprightRgbFrame? {
+    return runCatching {
+        val rawBmp = imageProxy.toBitmap()
+        val rotation = imageProxy.imageInfo.rotationDegrees
+        val uprightBmp = if (rotation != 0) {
+            val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+            Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true).also {
+                if (it !== rawBmp) rawBmp.recycle()
+            }
+        } else {
+            rawBmp
+        }
+
+        val maxDim = maxOf(uprightBmp.width, uprightBmp.height)
+        val scaledBmp = if (maxDim > maxEdge) {
+            val scale = maxEdge.toFloat() / maxDim.toFloat()
+            val tw = (uprightBmp.width * scale).toInt().coerceAtLeast(1)
+            val th = (uprightBmp.height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(uprightBmp, tw, th, true).also {
+                if (it !== uprightBmp) uprightBmp.recycle()
+            }
+        } else {
+            uprightBmp
+        }
+
+        val w = scaledBmp.width
+        val h = scaledBmp.height
+        val argb = IntArray(w * h)
+        scaledBmp.getPixels(argb, 0, w, 0, 0, w, h)
+        scaledBmp.recycle()
+
+        val rgb = ByteArray(w * h * 3)
+        for (i in argb.indices) {
+            val px = argb[i]
+            val out = i * 3
+            rgb[out] = ((px shr 16) and 0xFF).toByte()
+            rgb[out + 1] = ((px shr 8) and 0xFF).toByte()
+            rgb[out + 2] = (px and 0xFF).toByte()
+        }
+        UprightRgbFrame(rgbBytes = rgb, width = w, height = h)
+    }.getOrNull()
 }

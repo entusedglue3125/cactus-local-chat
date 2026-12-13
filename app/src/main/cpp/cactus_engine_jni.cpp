@@ -371,16 +371,112 @@ bool decode_image_to_rgb(
 
     jstring jpath = env->NewStringUTF(image_path.c_str());
     jobject decoded_bmp = env->CallStaticObjectMethod(bitmap_factory_cls, decode_file_mid, jpath);
-    env->DeleteLocalRef(jpath);
     if (env->ExceptionCheck() || !decoded_bmp) {
         if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(jpath);
         env->DeleteLocalRef(bitmap_factory_cls);
         env->DeleteLocalRef(bitmap_cls);
         env->DeleteLocalRef(config_cls);
         return false;
     }
 
+    // Respect JPEG EXIF orientation so portrait captures stay upright for OCR & YOLO boxes.
+    int exif_orientation = 1;
+    jclass exif_cls = env->FindClass("android/media/ExifInterface");
+    if (exif_cls) {
+        jmethodID exif_ctor = env->GetMethodID(exif_cls, "<init>", "(Ljava/lang/String;)V");
+        jmethodID get_attr_int = env->GetMethodID(exif_cls, "getAttributeInt", "(Ljava/lang/String;I)I");
+        if (exif_ctor && get_attr_int) {
+            jobject exif_obj = env->NewObject(exif_cls, exif_ctor, jpath);
+            if (!env->ExceptionCheck() && exif_obj) {
+                jstring tag_orient = env->NewStringUTF("Orientation");
+                exif_orientation = env->CallIntMethod(exif_obj, get_attr_int, tag_orient, 1);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    exif_orientation = 1;
+                }
+                env->DeleteLocalRef(tag_orient);
+                env->DeleteLocalRef(exif_obj);
+            } else if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        }
+        env->DeleteLocalRef(exif_cls);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(jpath);
+
     jobject working_bmp = decoded_bmp;
+    int raw_w = env->CallIntMethod(working_bmp, get_width_mid);
+    int raw_h = env->CallIntMethod(working_bmp, get_height_mid);
+
+    if (raw_w > 0 && raw_h > 0 && exif_orientation >= 2 && exif_orientation <= 8) {
+        jclass matrix_cls = env->FindClass("android/graphics/Matrix");
+        if (matrix_cls) {
+            jmethodID matrix_ctor = env->GetMethodID(matrix_cls, "<init>", "()V");
+            jmethodID post_rotate = env->GetMethodID(matrix_cls, "postRotate", "(F)Z");
+            jmethodID post_scale = env->GetMethodID(matrix_cls, "postScale", "(FF)Z");
+            jmethodID create_transformed = env->GetStaticMethodID(
+                bitmap_cls,
+                "createBitmap",
+                "(Landroid/graphics/Bitmap;IIIILandroid/graphics/Matrix;Z)Landroid/graphics/Bitmap;"
+            );
+            if (matrix_ctor && post_rotate && post_scale && create_transformed) {
+                jobject matrix_obj = env->NewObject(matrix_cls, matrix_ctor);
+                if (matrix_obj && !env->ExceptionCheck()) {
+                    bool apply_transform = true;
+                    switch (exif_orientation) {
+                        case 2: env->CallBooleanMethod(matrix_obj, post_scale, -1.0f, 1.0f); break;
+                        case 3: env->CallBooleanMethod(matrix_obj, post_rotate, 180.0f); break;
+                        case 4: env->CallBooleanMethod(matrix_obj, post_scale, 1.0f, -1.0f); break;
+                        case 5:
+                            env->CallBooleanMethod(matrix_obj, post_rotate, 90.0f);
+                            env->CallBooleanMethod(matrix_obj, post_scale, -1.0f, 1.0f);
+                            break;
+                        case 6: env->CallBooleanMethod(matrix_obj, post_rotate, 90.0f); break;
+                        case 7:
+                            env->CallBooleanMethod(matrix_obj, post_rotate, -90.0f);
+                            env->CallBooleanMethod(matrix_obj, post_scale, -1.0f, 1.0f);
+                            break;
+                        case 8: env->CallBooleanMethod(matrix_obj, post_rotate, -90.0f); break;
+                        default: apply_transform = false; break;
+                    }
+                    if (apply_transform && !env->ExceptionCheck()) {
+                        jobject rotated = env->CallStaticObjectMethod(
+                            bitmap_cls,
+                            create_transformed,
+                            working_bmp,
+                            0,
+                            0,
+                            raw_w,
+                            raw_h,
+                            matrix_obj,
+                            JNI_TRUE
+                        );
+                        if (!env->ExceptionCheck() && rotated) {
+                            if (rotated != working_bmp) {
+                                env->CallVoidMethod(working_bmp, recycle_mid);
+                                env->DeleteLocalRef(working_bmp);
+                                working_bmp = rotated;
+                            }
+                        } else if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                        }
+                    } else if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                    }
+                    env->DeleteLocalRef(matrix_obj);
+                } else if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                }
+            }
+            env->DeleteLocalRef(matrix_cls);
+        } else if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+
     int width = env->CallIntMethod(working_bmp, get_width_mid);
     int height = env->CallIntMethod(working_bmp, get_height_mid);
 
@@ -1124,10 +1220,13 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInitMirage(
 
 namespace {
 
-jstring run_mirage_describe_to_jstring(
+jstring run_mirage_rgb_to_jstring(
     JNIEnv* env,
     jlong raw_handle,
-    const std::string& image_path,
+    const uint8_t* rgb_ptr,
+    size_t rgb_len,
+    int width,
+    int height,
     const std::string& options_json,
     const std::string& language,
     const std::string& keywords,
@@ -1140,17 +1239,9 @@ jstring run_mirage_describe_to_jstring(
         return env->NewStringUTF("");
     }
     auto* mirage_handle = static_cast<MirageHandle*>(base_handle.get());
-    if (image_path.empty()) {
-        set_last_error("Empty image path for Mirage");
-        return env->NewStringUTF("");
-    }
-
-    std::vector<uint8_t> rgb;
-    int width = 0;
-    int height = 0;
-    if (!decode_image_to_rgb(env, image_path, rgb, width, height)) {
-        LOGE("run_mirage_describe_to_jstring: failed to decode image %s", image_path.c_str());
-        set_last_error("Failed to decode image");
+    if (!rgb_ptr || width <= 0 || height <= 0 ||
+        rgb_len < static_cast<size_t>(width) * static_cast<size_t>(height) * 3u) {
+        set_last_error("Invalid RGB frame buffer for Mirage");
         return env->NewStringUTF("");
     }
 
@@ -1171,13 +1262,13 @@ jstring run_mirage_describe_to_jstring(
             return env->NewStringUTF("");
         }
 
-        const char* default_opts = R"({"sections":["scene","objects","regions"],"fields":["bbox","score","position"],"dense_text":true})";
+        const char* default_opts = R"({"sections":["scene","objects","regions"],"fields":["bbox","score","position"],"dense_text":true,"text_conf":0.2,"max_text_lines":64})";
         const char* effective_opts = options_json.empty() ? default_opts : options_json.c_str();
         const char* lang_ptr = language.empty() ? nullptr : language.c_str();
         const char* kw_ptr = keywords.empty() ? nullptr : keywords.c_str();
 
         rc = cactus_describe(
-            rgb.data(),
+            rgb_ptr,
             width,
             height,
             effective_opts,
@@ -1197,7 +1288,7 @@ jstring run_mirage_describe_to_jstring(
             if (options_json.empty()) {
                 std::memset(output.data(), 0, output.size());
                 int rc_fallback = cactus_describe(
-                    rgb.data(),
+                    rgb_ptr,
                     width,
                     height,
                     "{}",
@@ -1216,12 +1307,49 @@ jstring run_mirage_describe_to_jstring(
     }
 
     if (best_json.empty() && rc < 0) {
-        LOGE("run_mirage_describe_to_jstring: cactus_describe failed: %s", cactus_last_error() ? cactus_last_error() : "unknown");
+        LOGE("run_mirage_rgb_to_jstring: cactus_describe failed: %s", cactus_last_error() ? cactus_last_error() : "unknown");
         return env->NewStringUTF("");
     }
     if (best_json.empty()) return env->NewStringUTF("");
     std::u16string utf16 = pop_complete_utf8_to_utf16(best_json);
     return env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
+}
+
+jstring run_mirage_describe_to_jstring(
+    JNIEnv* env,
+    jlong raw_handle,
+    const std::string& image_path,
+    const std::string& options_json,
+    const std::string& language,
+    const std::string& keywords,
+    jint threads
+) {
+    if (image_path.empty()) {
+        set_last_error("Empty image path for Mirage");
+        return env->NewStringUTF("");
+    }
+
+    std::vector<uint8_t> rgb;
+    int width = 0;
+    int height = 0;
+    if (!decode_image_to_rgb(env, image_path, rgb, width, height)) {
+        LOGE("run_mirage_describe_to_jstring: failed to decode image %s", image_path.c_str());
+        set_last_error("Failed to decode image");
+        return env->NewStringUTF("");
+    }
+
+    return run_mirage_rgb_to_jstring(
+        env,
+        raw_handle,
+        rgb.data(),
+        rgb.size(),
+        width,
+        height,
+        options_json,
+        language,
+        keywords,
+        threads
+    );
 }
 
 } // namespace
@@ -1258,6 +1386,50 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageTask(
     return run_mirage_describe_to_jstring(
         env, raw_handle, image_path, options_json, language, keywords, threads
     );
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageRgb(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong raw_handle,
+    jbyteArray jrgb,
+    jint width,
+    jint height,
+    jstring joptions_json,
+    jstring jlanguage,
+    jstring jkeywords,
+    jint threads
+) {
+    if (!jrgb || width <= 0 || height <= 0) {
+        return env->NewStringUTF("");
+    }
+    const jsize arr_len = env->GetArrayLength(jrgb);
+    const size_t required = static_cast<size_t>(width) * static_cast<size_t>(height) * 3u;
+    if (arr_len < static_cast<jsize>(required)) {
+        return env->NewStringUTF("");
+    }
+    jbyte* raw_bytes = env->GetByteArrayElements(jrgb, nullptr);
+    if (!raw_bytes) {
+        return env->NewStringUTF("");
+    }
+    const std::string options_json = jstring_to_std(env, joptions_json);
+    const std::string language = jstring_to_std(env, jlanguage);
+    const std::string keywords = jstring_to_std(env, jkeywords);
+    jstring result = run_mirage_rgb_to_jstring(
+        env,
+        raw_handle,
+        reinterpret_cast<const uint8_t*>(raw_bytes),
+        static_cast<size_t>(arr_len),
+        static_cast<int>(width),
+        static_cast<int>(height),
+        options_json,
+        language,
+        keywords,
+        threads
+    );
+    env->ReleaseByteArrayElements(jrgb, raw_bytes, JNI_ABORT);
+    return result;
 }
 
 JNIEXPORT void JNICALL

@@ -583,4 +583,68 @@ class ChatViewModelPipelineTest {
         assertTrue(gemmaPrompt.contains("form_decisions:"))
         assertTrue(gemmaPrompt.contains("CAFÉ #42"))
     }
+
+    @Test
+    fun liveCameraRgbFrameDecodesYoloPolygonAndRleMasksAndRespectsThermalGuard() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.MIRAGE)
+        fakeEngine.mirageJsonResponse = """
+            {
+              "scene": "Desk with monitor and cup",
+              "objects": [
+                {
+                  "id": 1,
+                  "name": "monitor",
+                  "description": "ultrawide display",
+                  "score": 0.91,
+                  "bbox": [50, 80, 920, 620],
+                  "mask": {"polygons": [[[50, 80], [920, 80], [920, 620], [50, 620]]]}
+                },
+                {
+                  "id": 2,
+                  "name": "cup",
+                  "score": 0.86,
+                  "bbox": [650, 640, 780, 820],
+                  "mask": {"size": [4, 4], "counts": [4, 4, 4, 4]}
+                }
+              ],
+              "regions": [
+                {"string": "DELL", "score": 0.95, "bbox": [450, 560, 520, 600]}
+              ]
+            }
+        """.trimIndent()
+
+        val vm = createViewModel(this)
+        val dummyRgb = ByteArray(16 * 16 * 3)
+        val result = vm.analyzeLiveCameraFrame(
+            rgbBytes = dummyRgb,
+            width = 16,
+            height = 16,
+            config = com.cactus.localchat.model.MirageTaskConfig()
+        )
+
+        assertNotNull(result)
+        assertEquals(2, result!!.detectedObjects.size)
+        assertEquals(1, result.detectedObjects[0].maskPolygons.size)
+        assertEquals(4, result.detectedObjects[0].maskPolygons[0].size)
+        assertNotNull(result.detectedObjects[1].rleMask)
+        assertEquals(4, result.detectedObjects[1].rleMask!!.width)
+        assertEquals("DELL", result.textBlocks.single().text)
+
+        val liveCall = fakeEngine.runMirageRgbCalls.single()
+        assertEquals(16, liveCall.width)
+        assertEquals(16, liveCall.height)
+        assertTrue(liveCall.optionsJson.contains("\"mask_format\":\"polygons\""))
+        assertTrue(liveCall.optionsJson.contains("\"text_conf\":0.2"))
+
+        // Severe thermal status skips live camera analysis cleanly
+        telemetrySource.emitThermalStatus(PowerManager.THERMAL_STATUS_SEVERE)
+        runCurrent()
+        val pausedResult = vm.analyzeLiveCameraFrame(
+            rgbBytes = dummyRgb,
+            width = 16,
+            height = 16,
+            config = com.cactus.localchat.model.MirageTaskConfig()
+        )
+        assertNull(pausedResult)
+    }
 }

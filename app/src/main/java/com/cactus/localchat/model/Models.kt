@@ -195,14 +195,16 @@ data class MirageTaskConfig(
         if (MirageTaskMode.SCENE_DESCRIPTION in activeTasks) {
             sections.put("scene")
         }
-        val needsObjects = MirageTaskMode.OBJECT_DETECTION in activeTasks ||
-            MirageTaskMode.IMAGE_SEGMENTATION in activeTasks
-        if (needsObjects) {
+        if (MirageTaskMode.OBJECT_DETECTION in activeTasks || MirageTaskMode.IMAGE_SEGMENTATION in activeTasks) {
             sections.put("objects")
+            root.put("conf", 0.25)
+            root.put("max_objects", 32)
         }
         if (MirageTaskMode.OCR_TEXT in activeTasks) {
             sections.put("regions")
             root.put("dense_text", true)
+            root.put("text_conf", 0.2)
+            root.put("max_text_lines", 64)
         }
         if (MirageTaskMode.SPATIAL_RELATIONS in activeTasks) {
             sections.put("relations")
@@ -245,6 +247,17 @@ data class MirageTaskConfig(
     }
 }
 
+data class MiragePoint(
+    val x: Float,
+    val y: Float,
+)
+
+data class MirageRleMask(
+    val width: Int,
+    val height: Int,
+    val counts: List<Int>,
+)
+
 data class MirageDetectedObject(
     val id: Int? = null,
     val name: String,
@@ -255,6 +268,8 @@ data class MirageDetectedObject(
     val count: Int? = null,
     val hasMask: Boolean = false,
     val polygonCount: Int = 0,
+    val maskPolygons: List<List<MiragePoint>> = emptyList(),
+    val rleMask: MirageRleMask? = null,
 )
 
 data class MirageSpatialRelation(
@@ -415,7 +430,7 @@ enum class AppUpdateStatus {
 }
 
 data class AppUpdateState(
-    val currentVersion: String = "2.1.1",
+    val currentVersion: String = "2.2.0",
     val status: AppUpdateStatus = AppUpdateStatus.IDLE,
     val latestVersion: String? = null,
     val apkName: String? = null,

@@ -12,6 +12,8 @@ import com.cactus.localchat.jni.CactusTokenCallback
 import com.cactus.localchat.model.MirageDetectedObject
 import com.cactus.localchat.model.MirageFormDecision
 import com.cactus.localchat.model.MirageOcrResult
+import com.cactus.localchat.model.MiragePoint
+import com.cactus.localchat.model.MirageRleMask
 import com.cactus.localchat.model.MirageSceneEvent
 import com.cactus.localchat.model.MirageSpatialRelation
 import com.cactus.localchat.model.MirageTaskConfig
@@ -346,6 +348,66 @@ class CactusInferenceRepository(
         }
     }
 
+    /**
+     * Runs fast in-memory Mirage vision analysis on an upright live RGB camera frame.
+     */
+    suspend fun analyzeLiveMirageRgb(
+        rgbBytes: ByteArray,
+        width: Int,
+        height: Int,
+        threads: Int,
+        taskConfig: MirageTaskConfig = MirageTaskConfig()
+    ): Result<MirageOcrResult> = withContext(ioDispatcher) {
+        val expectedDir = modelDirectoryFor(ModelVariant.MIRAGE)
+        val mirageFile = findMainModelFile(ModelVariant.MIRAGE)
+            ?: return@withContext Result.failure(
+                MissingModelException(
+                    variant = ModelVariant.MIRAGE,
+                    expectedDir = expectedDir.absolutePath,
+                    message = "Missing ${ModelVariant.MIRAGE.displayName} in ${expectedDir.absolutePath}"
+                )
+            )
+        if (!engine.isNativeAvailable) {
+            return@withContext Result.failure(
+                NativeUnavailableException(
+                    engine.unavailableReason ?: "Cactus native engine is unavailable"
+                )
+            )
+        }
+        val boundedThreads = threads.coerceIn(1, 8)
+        handleMutex.withLock {
+            if (activeMirageHandle <= 0L) {
+                val handle = engine.initMirage(
+                    modelPath = mirageFile.absolutePath,
+                    threads = boundedThreads,
+                    mmap = true
+                )
+                if (handle <= 0L) {
+                    return@withContext Result.failure(
+                        IllegalStateException(engine.getLastError().ifBlank { "Failed to initialize Cactus Mirage" })
+                    )
+                }
+                activeMirageHandle = handle
+            }
+            val rawJson = engine.runMirageRgb(
+                mirageHandle = activeMirageHandle,
+                rgbBytes = rgbBytes,
+                width = width,
+                height = height,
+                optionsJson = taskConfig.buildCactusOptionsJson(),
+                language = taskConfig.language.code,
+                keywords = taskConfig.detectionKeywords.trim().takeIf { it.isNotEmpty() },
+                threads = boundedThreads
+            )
+            if (rawJson.isBlank()) {
+                return@withContext Result.failure(
+                    IllegalStateException(engine.getLastError().ifBlank { "Mirage returned empty live frame output" })
+                )
+            }
+            Result.success(parseMirageJson(rawJson, taskConfig.language.code))
+        }
+    }
+
     fun parseMirageJson(rawJson: String, languageCode: String = "en"): MirageOcrResult {
         if (rawJson.isBlank()) {
             return MirageOcrResult(
@@ -418,16 +480,23 @@ class CactusInferenceRepository(
                                 val maskObj = item.opt("mask")?.takeIf { it !== JSONObject.NULL }
                                 var polyCount = 0
                                 var hasMask = false
+                                var maskPolygons: List<List<MiragePoint>> = emptyList()
+                                var rleMask: MirageRleMask? = null
                                 when (maskObj) {
                                     is JSONArray -> {
                                         hasMask = true
-                                        polyCount = maskObj.length()
+                                        maskPolygons = parseMaskPolygonsArray(maskObj)
+                                        polyCount = maskPolygons.size.coerceAtLeast(maskObj.length())
                                     }
                                     is JSONObject -> {
                                         hasMask = true
                                         val polys = maskObj.optJSONArray("polygons")
-                                        if (polys != null) polyCount = polys.length()
-                                        if (maskObj.has("counts") || maskObj.has("size")) hasBitmapMask = true
+                                        if (polys != null) {
+                                            maskPolygons = parseMaskPolygonsArray(polys)
+                                            polyCount = maskPolygons.size.coerceAtLeast(polys.length())
+                                        }
+                                        rleMask = parseRleMaskObject(maskObj)
+                                        if (rleMask != null) hasBitmapMask = true
                                     }
                                 }
                                 if (hasMask) {
@@ -444,7 +513,9 @@ class CactusInferenceRepository(
                                         position = posVal,
                                         count = countVal,
                                         hasMask = hasMask,
-                                        polygonCount = polyCount
+                                        polygonCount = polyCount,
+                                        maskPolygons = maskPolygons,
+                                        rleMask = rleMask
                                     )
                                 )
                             }
@@ -590,6 +661,73 @@ class CactusInferenceRepository(
                 languageCode = languageCode
             )
         }
+    }
+
+    private fun parseMaskPolygonsArray(array: JSONArray): List<List<MiragePoint>> {
+        if (array.length() == 0) return emptyList()
+        val first = array.opt(0)
+        // Case 1: flat numeric coordinates [x1, y1, x2, y2, ...]
+        if (first is Number) {
+            val pts = mutableListOf<MiragePoint>()
+            var idx = 0
+            while (idx + 1 < array.length()) {
+                val x = array.optDouble(idx, Double.NaN).toFloat()
+                val y = array.optDouble(idx + 1, Double.NaN).toFloat()
+                if (!x.isNaN() && !y.isNaN()) {
+                    pts.add(MiragePoint(x, y))
+                }
+                idx += 2
+            }
+            return if (pts.size >= 3) listOf(pts) else emptyList()
+        }
+        // Case 2: single ring [[x, y], [x, y], ...]
+        if (first is JSONArray && first.length() >= 2 && first.opt(0) is Number) {
+            val pts = parsePointRing(array)
+            return if (pts.size >= 3) listOf(pts) else emptyList()
+        }
+        // Case 3: list of rings [[[x, y], ...], [[x, y], ...]] or flat ring arrays
+        val polygons = mutableListOf<List<MiragePoint>>()
+        for (i in 0 until array.length()) {
+            val ringOrPoly = array.optJSONArray(i) ?: continue
+            if (ringOrPoly.length() == 0) continue
+            val innerFirst = ringOrPoly.opt(0)
+            if (innerFirst is Number) {
+                polygons.addAll(parseMaskPolygonsArray(ringOrPoly))
+            } else {
+                val pts = parsePointRing(ringOrPoly)
+                if (pts.size >= 3) polygons.add(pts)
+            }
+        }
+        return polygons
+    }
+
+    private fun parsePointRing(array: JSONArray): List<MiragePoint> {
+        val pts = mutableListOf<MiragePoint>()
+        for (i in 0 until array.length()) {
+            val pt = array.optJSONArray(i) ?: continue
+            if (pt.length() >= 2) {
+                val x = pt.optDouble(0, Double.NaN).toFloat()
+                val y = pt.optDouble(1, Double.NaN).toFloat()
+                if (!x.isNaN() && !y.isNaN()) {
+                    pts.add(MiragePoint(x, y))
+                }
+            }
+        }
+        return pts
+    }
+
+    private fun parseRleMaskObject(obj: JSONObject): MirageRleMask? {
+        val sizeArr = obj.optJSONArray("size") ?: return null
+        val countsArr = obj.optJSONArray("counts") ?: return null
+        if (sizeArr.length() < 2 || countsArr.length() == 0) return null
+        val h = sizeArr.optInt(0, 0)
+        val w = sizeArr.optInt(1, 0)
+        if (h <= 0 || w <= 0) return null
+        val counts = ArrayList<Int>(countsArr.length())
+        for (i in 0 until countsArr.length()) {
+            counts.add(countsArr.optInt(i, 0).coerceAtLeast(0))
+        }
+        return MirageRleMask(width = w, height = h, counts = counts)
     }
 
     private fun JSONObject.optNonNullString(key: String): String {

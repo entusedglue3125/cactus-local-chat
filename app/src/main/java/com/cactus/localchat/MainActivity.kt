@@ -225,6 +225,7 @@ private fun CactusLocalChatHost(
             deepDocumentOcr = uiState.defaultDeepDocumentOcr,
             onUpdateMirageConfig = viewModel::updateMirageTaskConfig,
             onToggleDeepDocumentOcr = viewModel::setDeepDocumentOcr,
+            onAnalyzeLiveFrame = viewModel::analyzeLiveCameraFrame,
             onImageCaptured = { imagePath ->
                 showCameraDialog = false
                 viewModel.attachImage(imagePath)

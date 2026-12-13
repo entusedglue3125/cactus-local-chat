@@ -316,6 +316,42 @@ class ChatViewModel(
         }
     }
 
+    suspend fun analyzeLiveCameraFrame(
+        rgbBytes: ByteArray,
+        width: Int,
+        height: Int,
+        config: com.cactus.localchat.model.MirageTaskConfig
+    ): com.cactus.localchat.model.MirageOcrResult? {
+        val thermal = thermalGuard.state.value
+        if (thermal.shouldPauseGeneration || thermal.shouldUnloadModels) {
+            return null
+        }
+        val stateSnapshot = _uiState.value
+        val effectiveThreads = thermal.effectiveThreads(stateSnapshot.config.cpuThreads).coerceAtMost(4)
+        val liveTasks = config.selectedTasks.ifEmpty {
+            setOf(
+                com.cactus.localchat.model.MirageTaskMode.SCENE_DESCRIPTION,
+                com.cactus.localchat.model.MirageTaskMode.OBJECT_DETECTION,
+                com.cactus.localchat.model.MirageTaskMode.IMAGE_SEGMENTATION,
+                com.cactus.localchat.model.MirageTaskMode.OCR_TEXT,
+            )
+        } + setOf(
+            com.cactus.localchat.model.MirageTaskMode.OBJECT_DETECTION,
+            com.cactus.localchat.model.MirageTaskMode.IMAGE_SEGMENTATION,
+        )
+        val liveConfig = config.copy(
+            selectedTasks = liveTasks,
+            maskFormat = com.cactus.localchat.model.MirageMaskFormat.POLYGONS,
+        )
+        return repository.analyzeLiveMirageRgb(
+            rgbBytes = rgbBytes,
+            width = width,
+            height = height,
+            threads = effectiveThreads,
+            taskConfig = liveConfig,
+        ).getOrNull()
+    }
+
     fun sendMessage(userText: String) {
         val trimmedText = userText.trim()
         val stateSnapshot = _uiState.value

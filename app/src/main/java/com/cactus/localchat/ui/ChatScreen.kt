@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -114,8 +115,12 @@ import com.cactus.localchat.model.ThermalBatteryState
 import com.cactus.localchat.ui.components.BreathingInferenceIndicator
 import com.cactus.localchat.ui.components.CactusMarkdownText
 import com.cactus.localchat.ui.components.ElasticModelLoadBar
+import com.cactus.localchat.ui.components.MirageWhatItIsStrip
 import com.cactus.localchat.ui.components.OdometerText
 import com.cactus.localchat.ui.components.StreamingChunkFadeText
+import com.cactus.localchat.ui.components.YoloImageInspectorDialog
+import com.cactus.localchat.ui.components.YoloMaskOverlay
+import com.cactus.localchat.ui.components.resolveUprightImageAspectRatio
 import com.cactus.localchat.ui.components.specularCardBorder
 import com.cactus.localchat.ui.components.tactileSquish
 import com.cactus.localchat.ui.state.ChatUiState
@@ -1060,15 +1065,82 @@ private fun ChatMessageCard(
                 }
 
                 message.imagePath?.let { path ->
-                    AsyncImage(
-                        model = File(path),
-                        contentDescription = "Attached message image",
-                        contentScale = ContentScale.Crop,
+                    var showInspector by remember(message.id) { mutableStateOf(false) }
+                    var selectedObjectIdx by remember(message.id) { mutableStateOf<Int?>(null) }
+                    var showOverlays by remember(message.id) { mutableStateOf(true) }
+                    val aspect = remember(path) { resolveUprightImageAspectRatio(path) }
+                    val ocrOverlay = message.mirageOcrResult
+
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(170.dp)
-                            .clip(RoundedCornerShape(10.dp)),
-                    )
+                            .aspectRatio(aspect)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(enabled = ocrOverlay != null) { showInspector = true }
+                            .testTag("message_yolo_overlay"),
+                    ) {
+                        AsyncImage(
+                            model = File(path),
+                            contentDescription = "Attached message image",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        if (ocrOverlay != null && showOverlays) {
+                            YoloMaskOverlay(
+                                result = ocrOverlay,
+                                showBoxes = true,
+                                showMasks = true,
+                                showOcrRegions = true,
+                                selectedObjectIndex = selectedObjectIdx,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+
+                    if (ocrOverlay != null &&
+                        (ocrOverlay.detectedObjects.isNotEmpty() || ocrOverlay.textBlocks.isNotEmpty())
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { showOverlays = !showOverlays },
+                                modifier = Modifier.testTag("toggle_image_overlays"),
+                            ) {
+                                Text(
+                                    text = if (showOverlays) "Hide YOLO/Masks" else "Show YOLO/Masks",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                            TextButton(
+                                onClick = { showInspector = true },
+                                modifier = Modifier.testTag("open_yolo_inspector"),
+                            ) {
+                                Text(
+                                    text = "Inspect (${ocrOverlay.detectedObjects.size} obj • ${ocrOverlay.textBlocks.size} txt)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+
+                        if (ocrOverlay.detectedObjects.isNotEmpty()) {
+                            MirageWhatItIsStrip(
+                                objects = ocrOverlay.detectedObjects,
+                                selectedIndex = selectedObjectIdx,
+                                onSelectIndex = { selectedObjectIdx = it },
+                            )
+                        }
+                    }
+
+                    if (showInspector && ocrOverlay != null) {
+                        YoloImageInspectorDialog(
+                            imagePath = path,
+                            result = ocrOverlay,
+                            onDismiss = { showInspector = false },
+                        )
+                    }
                 }
 
                 if (message.usedDeepDocumentOcr) {

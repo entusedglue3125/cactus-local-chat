@@ -58,6 +58,15 @@ data class RunMirageTaskCall(
     val threads: Int
 )
 
+data class RunMirageRgbCall(
+    val width: Int,
+    val height: Int,
+    val optionsJson: String,
+    val language: String?,
+    val keywords: String?,
+    val threads: Int
+)
+
 class FakeCactusEngineBridge(
     override var isNativeAvailable: Boolean = true,
     override var unavailableReason: String? = "libcactus_engine.so not loaded"
@@ -70,6 +79,7 @@ class FakeCactusEngineBridge(
     val generateCalls = CopyOnWriteArrayList<GenerateCall>()
     val runMirageOcrCalls = CopyOnWriteArrayList<RunMirageOcrCall>()
     val runMirageTaskCalls = CopyOnWriteArrayList<RunMirageTaskCall>()
+    val runMirageRgbCalls = CopyOnWriteArrayList<RunMirageRgbCall>()
     val cancelCalls = CopyOnWriteArrayList<Long>()
     val destroyCalls = CopyOnWriteArrayList<Long>()
 
@@ -171,6 +181,21 @@ class FakeCactusEngineBridge(
             RunMirageTaskCall(mirageHandle, imagePath, optionsJson, language, keywords, threads)
         )
         return runMirageOcr(mirageHandle, imagePath, threads)
+    }
+
+    override fun runMirageRgb(
+        mirageHandle: Long,
+        rgbBytes: ByteArray,
+        width: Int,
+        height: Int,
+        optionsJson: String,
+        language: String?,
+        keywords: String?,
+        threads: Int
+    ): String {
+        runMirageRgbCalls.add(RunMirageRgbCall(width, height, optionsJson, language, keywords, threads))
+        if (!isNativeAvailable) return ""
+        return mirageJsonResponse
     }
 
     override fun destroy(handle: Long) {
