@@ -1122,6 +1122,110 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeInitMirage(
     return register_handle(handle);
 }
 
+namespace {
+
+jstring run_mirage_describe_to_jstring(
+    JNIEnv* env,
+    jlong raw_handle,
+    const std::string& image_path,
+    const std::string& options_json,
+    const std::string& language,
+    const std::string& keywords,
+    jint threads
+) {
+    clear_last_error();
+    auto base_handle = lookup_handle(raw_handle);
+    if (!base_handle || base_handle->magic != MAGIC_MIRAGE) {
+        set_last_error("Invalid Mirage handle");
+        return env->NewStringUTF("");
+    }
+    auto* mirage_handle = static_cast<MirageHandle*>(base_handle.get());
+    if (image_path.empty()) {
+        set_last_error("Empty image path for Mirage");
+        return env->NewStringUTF("");
+    }
+
+    std::vector<uint8_t> rgb;
+    int width = 0;
+    int height = 0;
+    if (!decode_image_to_rgb(env, image_path, rgb, width, height)) {
+        LOGE("run_mirage_describe_to_jstring: failed to decode image %s", image_path.c_str());
+        set_last_error("Failed to decode image");
+        return env->NewStringUTF("");
+    }
+
+    std::vector<char> output(kMirageOutputCapacity, '\0');
+    int bounded_threads = std::max(1, std::min(8, static_cast<int>(threads)));
+
+    std::string best_json;
+    int rc = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_cactus_mutex);
+        const unsigned char* bytes = mirage_handle->mapped_ptr != MAP_FAILED
+            ? static_cast<const unsigned char*>(mirage_handle->mapped_ptr)
+            : mirage_handle->heap_weights.data();
+        size_t size = mirage_handle->mapped_size > 0
+            ? mirage_handle->mapped_size
+            : mirage_handle->heap_weights.size();
+        if (!ensure_cactus_loaded_locked(bytes, size, bounded_threads)) {
+            return env->NewStringUTF("");
+        }
+
+        const char* default_opts = R"({"sections":["scene","objects","regions"],"fields":["bbox","score","position"],"dense_text":true})";
+        const char* effective_opts = options_json.empty() ? default_opts : options_json.c_str();
+        const char* lang_ptr = language.empty() ? nullptr : language.c_str();
+        const char* kw_ptr = keywords.empty() ? nullptr : keywords.c_str();
+
+        rc = cactus_describe(
+            rgb.data(),
+            width,
+            height,
+            effective_opts,
+            lang_ptr,
+            kw_ptr,
+            output.data(),
+            static_cast<int>(output.size())
+        );
+
+        if (rc >= 0 && output[0] != '\0') {
+            best_json.assign(output.data());
+        } else if (rc < 0) {
+            const char* err = cactus_last_error();
+            if (err && err[0] != '\0') {
+                set_last_error(err);
+            }
+            if (options_json.empty()) {
+                std::memset(output.data(), 0, output.size());
+                int rc_fallback = cactus_describe(
+                    rgb.data(),
+                    width,
+                    height,
+                    "{}",
+                    lang_ptr,
+                    kw_ptr,
+                    output.data(),
+                    static_cast<int>(output.size())
+                );
+                if (rc_fallback >= 0 && output[0] != '\0') {
+                    best_json.assign(output.data());
+                    clear_last_error();
+                    rc = rc_fallback;
+                }
+            }
+        }
+    }
+
+    if (best_json.empty() && rc < 0) {
+        LOGE("run_mirage_describe_to_jstring: cactus_describe failed: %s", cactus_last_error() ? cactus_last_error() : "unknown");
+        return env->NewStringUTF("");
+    }
+    if (best_json.empty()) return env->NewStringUTF("");
+    std::u16string utf16 = pop_complete_utf8_to_utf16(best_json);
+    return env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
+}
+
+} // namespace
+
 JNIEXPORT jstring JNICALL
 Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
     JNIEnv* env,
@@ -1130,80 +1234,30 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
     jstring jimage_path,
     jint threads
 ) {
-    auto base_handle = lookup_handle(raw_handle);
-    if (!base_handle || base_handle->magic != MAGIC_MIRAGE) return env->NewStringUTF("");
-    auto* mirage_handle = static_cast<MirageHandle*>(base_handle.get());
-
     const std::string image_path = jstring_to_std(env, jimage_path);
-    if (image_path.empty()) return env->NewStringUTF("");
-
-    std::vector<uint8_t> rgb;
-    int width = 0;
-    int height = 0;
-    if (!decode_image_to_rgb(env, image_path, rgb, width, height)) {
-        LOGE("nativeRunMirageOcr: failed to decode image %s", image_path.c_str());
-        return env->NewStringUTF("");
-    }
-
-    std::vector<char> output(kMirageOutputCapacity, '\0');
-    int bounded_threads = std::max(1, std::min(8, static_cast<int>(threads)));
-
-    std::lock_guard<std::mutex> lock(g_cactus_mutex);
-    const unsigned char* bytes = mirage_handle->mapped_ptr != MAP_FAILED
-        ? static_cast<const unsigned char*>(mirage_handle->mapped_ptr)
-        : mirage_handle->heap_weights.data();
-    size_t size = mirage_handle->mapped_size > 0
-        ? mirage_handle->mapped_size
-        : mirage_handle->heap_weights.size();
-    if (!ensure_cactus_loaded_locked(bytes, size, bounded_threads)) {
-        return env->NewStringUTF("");
-    }
-
-    const char* primary_opts = R"({"sections":["description","scene","objects","text"],"fields":["bbox","conf"],"dense_text":true})";
-    int rc = cactus_describe(
-        rgb.data(),
-        width,
-        height,
-        primary_opts,
-        nullptr,
-        nullptr,
-        output.data(),
-        static_cast<int>(output.size())
+    return run_mirage_describe_to_jstring(
+        env, raw_handle, image_path, "", "", "", threads
     );
-    std::string best_json;
-    if (rc >= 0 && output[0] != '\0') {
-        best_json.assign(output.data());
-    }
-    const bool has_desc = best_json.find("\"description\"") != std::string::npos ||
-                          best_json.find("\"scene\"") != std::string::npos;
-    if (rc < 0 || !has_desc) {
-        std::memset(output.data(), 0, output.size());
-        int rc_fallback = cactus_describe(
-            rgb.data(),
-            width,
-            height,
-            "{}",
-            nullptr,
-            nullptr,
-            output.data(),
-            static_cast<int>(output.size())
-        );
-        if (rc_fallback >= 0 && output[0] != '\0') {
-            std::string fb_json(output.data());
-            if (best_json.empty() || fb_json.size() > best_json.size()) {
-                best_json = std::move(fb_json);
-            }
-            rc = rc_fallback;
-        }
-    }
+}
 
-    if (best_json.empty() && rc < 0) {
-        LOGE("nativeRunMirageOcr: cactus_describe failed: %s", cactus_last_error() ? cactus_last_error() : "unknown");
-        return env->NewStringUTF("");
-    }
-
-    std::u16string utf16 = pop_complete_utf8_to_utf16(best_json);
-    return env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
+JNIEXPORT jstring JNICALL
+Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageTask(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong raw_handle,
+    jstring jimage_path,
+    jstring joptions_json,
+    jstring jlanguage,
+    jstring jkeywords,
+    jint threads
+) {
+    const std::string image_path = jstring_to_std(env, jimage_path);
+    const std::string options_json = jstring_to_std(env, joptions_json);
+    const std::string language = jstring_to_std(env, jlanguage);
+    const std::string keywords = jstring_to_std(env, jkeywords);
+    return run_mirage_describe_to_jstring(
+        env, raw_handle, image_path, options_json, language, keywords, threads
+    );
 }
 
 JNIEXPORT void JNICALL

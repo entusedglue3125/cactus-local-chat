@@ -90,11 +90,203 @@ data class OcrTextBlock(
     val boundingBox: OcrBoundingBox?
 )
 
+enum class MirageTaskMode(
+    val sectionKey: String,
+    val shortLabel: String,
+    val title: String,
+    val summary: String,
+) {
+    SCENE_DESCRIPTION(
+        sectionKey = "scene",
+        shortLabel = "Scene",
+        title = "Scene Description",
+        summary = "Place, lighting, surfaces & context (7 languages)",
+    ),
+    OBJECT_DETECTION(
+        sectionKey = "objects",
+        shortLabel = "Objects",
+        title = "Open-Vocab Objects",
+        summary = "Attributes, 0-1000 boxes, scores & entity IDs",
+    ),
+    IMAGE_SEGMENTATION(
+        sectionKey = "mask",
+        shortLabel = "Segment",
+        title = "Image Segmentation",
+        summary = "Outlines/polygons, largest, merged or bitmap masks",
+    ),
+    OCR_TEXT(
+        sectionKey = "regions",
+        shortLabel = "OCR Text",
+        title = "OCR Text Reading",
+        summary = "Detects text regions with scores & reads visible text",
+    ),
+    SPATIAL_RELATIONS(
+        sectionKey = "relations",
+        shortLabel = "Relations",
+        title = "Spatial Relations & Events",
+        summary = "Relations, actions & short reasoning trace",
+    ),
+    STRUCTURED_FORM(
+        sectionKey = "form",
+        shortLabel = "Form Fill",
+        title = "Structured Decisions & Form",
+        summary = "Label choice, range count, text field or box link",
+    );
+}
+
+enum class MirageLanguage(
+    val code: String,
+    val badge: String,
+    val displayName: String,
+) {
+    ENGLISH("en", "EN", "English"),
+    GERMAN("de", "DE", "German"),
+    FRENCH("fr", "FR", "French"),
+    SPANISH("es", "ES", "Spanish"),
+    ITALIAN("it", "IT", "Italian"),
+    DUTCH("nl", "NL", "Dutch"),
+    POLISH("pl", "PL", "Polish"),
+}
+
+enum class MirageMaskFormat(
+    val wireValue: String,
+    val label: String,
+) {
+    POLYGONS("polygons", "Polygons"),
+    LARGEST("largest", "Largest"),
+    MERGED("merged", "Merged"),
+    BITMAP("bitmap", "Bitmap"),
+}
+
+enum class MirageFormPreset(
+    val label: String,
+    val schemaJson: String,
+) {
+    SCENE_CHECKLIST(
+        label = "Scene Check",
+        schemaJson = """{"setting":{"type":"string","enum":["indoor","outdoor"]},"object_count":{"type":"integer","minimum":0,"maximum":20},"note":{"type":"string","maxLength":64}}""",
+    ),
+    DOCUMENT_FORM(
+        label = "Document",
+        schemaJson = """{"doc_type":{"type":"string","enum":["receipt","invoice","id","label","note","other"]},"line_items":{"type":"integer","minimum":0,"maximum":50},"headline":{"type":"string","maxLength":48}}""",
+    ),
+    OBJECT_BOX_LINK(
+        label = "Object Box",
+        schemaJson = """{"primary_object":{"type":"string","enum":["person","device","document","cup","vehicle","other"]},"primary_box":{"type":"array","x-source":"primary_object"},"count":{"type":"integer","minimum":0,"maximum":15}}""",
+    ),
+}
+
+data class MirageTaskConfig(
+    val selectedTasks: Set<MirageTaskMode> = setOf(
+        MirageTaskMode.SCENE_DESCRIPTION,
+        MirageTaskMode.OBJECT_DETECTION,
+        MirageTaskMode.OCR_TEXT,
+    ),
+    val language: MirageLanguage = MirageLanguage.ENGLISH,
+    val maskFormat: MirageMaskFormat = MirageMaskFormat.POLYGONS,
+    val detectionKeywords: String = "",
+    val formSchemaJson: String = MirageFormPreset.SCENE_CHECKLIST.schemaJson,
+) {
+    fun buildCactusOptionsJson(): String {
+        val activeTasks = selectedTasks.ifEmpty { setOf(MirageTaskMode.SCENE_DESCRIPTION) }
+        val root = org.json.JSONObject()
+        val sections = org.json.JSONArray()
+
+        if (MirageTaskMode.SCENE_DESCRIPTION in activeTasks) {
+            sections.put("scene")
+        }
+        val needsObjects = MirageTaskMode.OBJECT_DETECTION in activeTasks ||
+            MirageTaskMode.IMAGE_SEGMENTATION in activeTasks
+        if (needsObjects) {
+            sections.put("objects")
+        }
+        if (MirageTaskMode.OCR_TEXT in activeTasks) {
+            sections.put("regions")
+            root.put("dense_text", true)
+        }
+        if (MirageTaskMode.SPATIAL_RELATIONS in activeTasks) {
+            sections.put("relations")
+            sections.put("events")
+            sections.put("reasoning")
+        }
+        if (sections.length() > 0) {
+            root.put("sections", sections)
+        }
+
+        val fields = org.json.JSONArray().apply {
+            put("bbox")
+            put("score")
+            put("position")
+            if (MirageTaskMode.IMAGE_SEGMENTATION in activeTasks) {
+                put("mask")
+            }
+        }
+        root.put("fields", fields)
+
+        if (MirageTaskMode.IMAGE_SEGMENTATION in activeTasks) {
+            root.put("mask_format", maskFormat.wireValue)
+        }
+
+        if (MirageTaskMode.STRUCTURED_FORM in activeTasks) {
+            val formObj = runCatching { org.json.JSONObject(formSchemaJson.trim()) }.getOrNull()
+                ?: org.json.JSONObject(MirageFormPreset.SCENE_CHECKLIST.schemaJson)
+            if (formObj.length() > 0) {
+                root.put("form", formObj)
+            }
+        }
+        return root.toString()
+    }
+
+    fun summaryLabel(): String {
+        val tasks = selectedTasks.ifEmpty { setOf(MirageTaskMode.SCENE_DESCRIPTION) }
+        return MirageTaskMode.entries
+            .filter { it in tasks }
+            .joinToString(" + ") { it.shortLabel }
+    }
+}
+
+data class MirageDetectedObject(
+    val id: Int? = null,
+    val name: String,
+    val description: String = "",
+    val confidence: Float = 0f,
+    val boundingBox: OcrBoundingBox? = null,
+    val position: String? = null,
+    val count: Int? = null,
+    val hasMask: Boolean = false,
+    val polygonCount: Int = 0,
+)
+
+data class MirageSpatialRelation(
+    val subject: String,
+    val predicate: String,
+    val objectName: String,
+)
+
+data class MirageSceneEvent(
+    val actor: String,
+    val action: String,
+    val target: String,
+)
+
+data class MirageFormDecision(
+    val field: String,
+    val value: String,
+    val probability: Float? = null,
+)
+
 data class MirageOcrResult(
     val sceneDescription: String,
     val objects: List<String>,
     val textBlocks: List<OcrTextBlock>,
-    val rawJson: String
+    val rawJson: String,
+    val detectedObjects: List<MirageDetectedObject> = emptyList(),
+    val relations: List<MirageSpatialRelation> = emptyList(),
+    val events: List<MirageSceneEvent> = emptyList(),
+    val reasoning: String? = null,
+    val formDecisions: List<MirageFormDecision> = emptyList(),
+    val maskSummary: String? = null,
+    val languageCode: String = "en",
 )
 
 enum class ThermalThrottleLevel {
@@ -223,7 +415,7 @@ enum class AppUpdateStatus {
 }
 
 data class AppUpdateState(
-    val currentVersion: String = "2.0.1",
+    val currentVersion: String = "2.1.0",
     val status: AppUpdateStatus = AppUpdateStatus.IDLE,
     val latestVersion: String? = null,
     val apkName: String? = null,

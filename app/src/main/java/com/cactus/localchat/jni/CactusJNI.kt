@@ -40,6 +40,15 @@ interface CactusEngineBridge {
         threads: Int
     ): String
 
+    fun runMirageTask(
+        mirageHandle: Long,
+        imagePath: String,
+        optionsJson: String,
+        language: String?,
+        keywords: String?,
+        threads: Int
+    ): String = runMirageOcr(mirageHandle, imagePath, threads)
+
     fun destroy(handle: Long)
 
     fun getLastError(): String = ""
@@ -117,6 +126,25 @@ object CactusJNI : CactusEngineBridge {
         return nativeRunMirageOcr(mirageHandle, imagePath, threads)
     }
 
+    override fun runMirageTask(
+        mirageHandle: Long,
+        imagePath: String,
+        optionsJson: String,
+        language: String?,
+        keywords: String?,
+        threads: Int
+    ): String {
+        if (!isNativeAvailable) return ""
+        return nativeRunMirageTask(
+            mirageHandle,
+            imagePath,
+            optionsJson,
+            language,
+            keywords,
+            threads
+        )
+    }
+
     override fun destroy(handle: Long) {
         if (!isNativeAvailable) return
         nativeDestroy(handle)
@@ -164,6 +192,16 @@ object CactusJNI : CactusEngineBridge {
     external fun nativeRunMirageOcr(
         mirageHandle: Long,
         imagePath: String,
+        threads: Int
+    ): String
+
+    @JvmStatic
+    external fun nativeRunMirageTask(
+        mirageHandle: Long,
+        imagePath: String,
+        optionsJson: String,
+        language: String?,
+        keywords: String?,
         threads: Int
     ): String
 

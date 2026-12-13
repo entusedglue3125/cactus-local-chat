@@ -500,4 +500,87 @@ class ChatViewModelPipelineTest {
         assertEquals(2, vm.uiState.value.messages.size)
         assertEquals("REGENERATED.", vm.uiState.value.messages.last().content)
     }
+
+    @Test
+    fun mirageTaskOptionsLanguageMaskFormatAndFormSchemaFlowEndToEnd() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+        createDummyModelFile(context, ModelVariant.MIRAGE)
+
+        fakeEngine.mirageJsonResponse = """
+            {
+              "scene": "Ein Schreibtisch mit Kaffeetasse",
+              "objects": [
+                {"id": 1, "name": "Kaffeetasse", "description": "ceramic mug", "score": 0.94, "bbox": [100, 200, 300, 400], "mask": {"polygons": [[[100, 200], [300, 200], [300, 400]]]}}
+              ],
+              "regions": [
+                {"string": "CAFÉ #42", "score": 0.98, "bbox": [50, 50, 200, 90]}
+              ],
+              "relations": [
+                {"subject": "Kaffeetasse", "predicate": "sits on", "object": "Schreibtisch"}
+              ],
+              "events": [
+                {"actor": "mug", "action": "resting", "target": "desk"}
+              ],
+              "reasoning": "Ceramic mug positioned directly on flat desk surface.",
+              "form": {
+                "setting": {"value": "indoor", "probability": 0.99},
+                "object_count": {"value": 1, "probability": 0.92}
+              }
+            }
+        """.trimIndent()
+        fakeEngine.tokensToEmit = listOf("It shows a coffee mug indoors.")
+
+        val customConfig = com.cactus.localchat.model.MirageTaskConfig(
+            selectedTasks = setOf(
+                com.cactus.localchat.model.MirageTaskMode.SCENE_DESCRIPTION,
+                com.cactus.localchat.model.MirageTaskMode.OBJECT_DETECTION,
+                com.cactus.localchat.model.MirageTaskMode.IMAGE_SEGMENTATION,
+                com.cactus.localchat.model.MirageTaskMode.OCR_TEXT,
+                com.cactus.localchat.model.MirageTaskMode.SPATIAL_RELATIONS,
+                com.cactus.localchat.model.MirageTaskMode.STRUCTURED_FORM,
+            ),
+            language = com.cactus.localchat.model.MirageLanguage.GERMAN,
+            maskFormat = com.cactus.localchat.model.MirageMaskFormat.POLYGONS,
+            detectionKeywords = "mug, desk",
+            formSchemaJson = com.cactus.localchat.model.MirageFormPreset.SCENE_CHECKLIST.schemaJson,
+        )
+
+        val vm = createViewModel(this)
+        vm.attachImage("/tmp/custom_capture.jpg")
+        vm.updateMirageTaskConfig(customConfig)
+        vm.sendMessage("Analyze all tasks")
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && !it.isStreaming }
+        }
+
+        val nativeCall = fakeEngine.runMirageTaskCalls.last()
+        assertEquals("de", nativeCall.language)
+        assertEquals("mug, desk", nativeCall.keywords)
+        assertTrue(nativeCall.optionsJson.contains("\"scene\""))
+        assertTrue(nativeCall.optionsJson.contains("\"objects\""))
+        assertTrue(nativeCall.optionsJson.contains("\"regions\""))
+        assertTrue(nativeCall.optionsJson.contains("\"relations\""))
+        assertTrue(nativeCall.optionsJson.contains("\"events\""))
+        assertTrue(nativeCall.optionsJson.contains("\"reasoning\""))
+        assertTrue(nativeCall.optionsJson.contains("\"mask_format\":\"polygons\""))
+        assertTrue(nativeCall.optionsJson.contains("\"form\":{"))
+
+        val userMsg = vm.uiState.value.messages.first { it.role == MessageRole.USER }
+        val parsed = userMsg.mirageOcrResult!!
+        assertEquals("Ein Schreibtisch mit Kaffeetasse", parsed.sceneDescription)
+        assertEquals(1, parsed.detectedObjects.size)
+        assertEquals(1, parsed.detectedObjects.first().id)
+        assertEquals("Kaffeetasse sits on Schreibtisch", "${parsed.relations.first().subject} ${parsed.relations.first().predicate} ${parsed.relations.first().objectName}")
+        assertEquals("setting", parsed.formDecisions.first().field)
+        assertEquals("indoor", parsed.formDecisions.first().value)
+
+        val gemmaPrompt = fakeEngine.generateCalls.last().prompt
+        assertTrue(gemmaPrompt.contains("relations:"))
+        assertTrue(gemmaPrompt.contains("events:"))
+        assertTrue(gemmaPrompt.contains("reasoning:"))
+        assertTrue(gemmaPrompt.contains("form_decisions:"))
+        assertTrue(gemmaPrompt.contains("CAFÉ #42"))
+    }
 }

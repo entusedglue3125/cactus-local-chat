@@ -420,7 +420,7 @@ class AppSelfUpdater(
             return runCatching {
                 @Suppress("DEPRECATION")
                 context.packageManager.getPackageInfo(context.packageName, 0).versionName
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "2.0.1"
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "2.1.0"
         }
     }
 }

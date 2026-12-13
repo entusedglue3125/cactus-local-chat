@@ -11,6 +11,7 @@ import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,12 +23,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +58,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.cactus.localchat.R
+import com.cactus.localchat.model.MirageTaskConfig
+import com.cactus.localchat.model.MirageTaskMode
 import com.cactus.localchat.ui.theme.CactusColors
 import java.io.File
 
@@ -61,6 +67,10 @@ import java.io.File
 fun CameraCaptureDialog(
     onImageCaptured: (String) -> Unit,
     onDismiss: () -> Unit,
+    mirageConfig: MirageTaskConfig = MirageTaskConfig(),
+    deepDocumentOcr: Boolean = false,
+    onUpdateMirageConfig: (MirageTaskConfig) -> Unit = {},
+    onToggleDeepDocumentOcr: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -228,7 +238,78 @@ fun CameraCaptureDialog(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "What should Cactus do?",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val chipColors = FilterChipDefaults.filterChipColors(
+                            containerColor = CactusColors.SurfaceVariant,
+                            labelColor = CactusColors.OnSurfaceVariant,
+                            selectedContainerColor = CactusColors.PrimaryContainer,
+                            selectedLabelColor = CactusColors.Primary,
+                        )
+                        MirageTaskMode.entries.forEach { mode ->
+                            val selected = !deepDocumentOcr && mode in mirageConfig.selectedTasks
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    if (deepDocumentOcr) onToggleDeepDocumentOcr(false)
+                                    val updated = if (mode in mirageConfig.selectedTasks) {
+                                        (mirageConfig.selectedTasks - mode).ifEmpty { setOf(mode) }
+                                    } else {
+                                        mirageConfig.selectedTasks + mode
+                                    }
+                                    onUpdateMirageConfig(mirageConfig.copy(selectedTasks = updated))
+                                },
+                                label = {
+                                    Text(
+                                        text = mode.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                    )
+                                },
+                                colors = chipColors,
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = CactusColors.Outline,
+                                    selectedBorderColor = CactusColors.Primary.copy(alpha = 0.5f),
+                                ),
+                                modifier = Modifier.testTag("camera_task_${mode.sectionKey}"),
+                            )
+                        }
+                        FilterChip(
+                            selected = deepDocumentOcr,
+                            onClick = { onToggleDeepDocumentOcr(!deepDocumentOcr) },
+                            label = {
+                                Text(
+                                    text = "Deep Doc (E4B)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                )
+                            },
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = deepDocumentOcr,
+                                borderColor = CactusColors.Outline,
+                                selectedBorderColor = CactusColors.Primary.copy(alpha = 0.5f),
+                            ),
+                            modifier = Modifier.testTag("camera_deep_doc_chip"),
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

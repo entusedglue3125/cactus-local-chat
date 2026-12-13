@@ -174,6 +174,7 @@ private fun CactusLocalChatHost(
                 onUpdateSystemPrompt = viewModel::updateSystemPrompt,
                 onRegenerateLastResponse = viewModel::regenerateLastResponse,
                 onUpdateCpuThreads = viewModel::updateCpuThreads,
+                onUpdateMirageConfig = viewModel::updateMirageTaskConfig,
             )
         }
 
@@ -220,6 +221,10 @@ private fun CactusLocalChatHost(
 
     if (showCameraDialog) {
         CameraCaptureDialog(
+            mirageConfig = uiState.defaultMirageConfig,
+            deepDocumentOcr = uiState.defaultDeepDocumentOcr,
+            onUpdateMirageConfig = viewModel::updateMirageTaskConfig,
+            onToggleDeepDocumentOcr = viewModel::setDeepDocumentOcr,
             onImageCaptured = { imagePath ->
                 showCameraDialog = false
                 viewModel.attachImage(imagePath)

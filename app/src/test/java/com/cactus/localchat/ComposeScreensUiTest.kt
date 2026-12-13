@@ -472,6 +472,57 @@ class ComposeScreensUiTest {
     }
 
     @Test
+    fun ocrPreviewSheetDisplaysAllSixMirageTaskOptionsAndSubControls() {
+        var currentConfig = com.cactus.localchat.model.MirageTaskConfig()
+
+        composeRule.setContent {
+            val attachmentState = androidx.compose.runtime.remember {
+                androidx.compose.runtime.mutableStateOf(
+                    PendingAttachment(
+                        imagePath = "/tmp/local_capture.jpg",
+                        deepDocumentOcr = false,
+                        mirageConfig = currentConfig
+                    )
+                )
+            }
+            CactusTheme {
+                com.cactus.localchat.ui.OcrPreviewSheet(
+                    attachment = attachmentState.value,
+                    onToggleDeepDocumentOcr = { enabled ->
+                        attachmentState.value = attachmentState.value.copy(deepDocumentOcr = enabled)
+                    },
+                    onClearAttachment = {},
+                    onUpdateMirageConfig = { updated ->
+                        currentConfig = updated
+                        attachmentState.value = attachmentState.value.copy(
+                            mirageConfig = updated,
+                            deepDocumentOcr = false
+                        )
+                    }
+                )
+            }
+        }
+
+        // All 6 Cactus Mirage option chips exist
+        composeRule.onNodeWithTag("mirage_task_scene").assertExists()
+        composeRule.onNodeWithTag("mirage_task_objects").assertExists()
+        composeRule.onNodeWithTag("mirage_task_mask").assertExists()
+        composeRule.onNodeWithTag("mirage_task_regions").assertExists()
+        composeRule.onNodeWithTag("mirage_task_relations").assertExists()
+        composeRule.onNodeWithTag("mirage_task_form").assertExists()
+
+        // Selecting Segment and Form Fill reveals their controls and updates MirageTaskConfig
+        composeRule.onNodeWithTag("mirage_task_mask").performClick()
+        composeRule.onNodeWithTag("mirage_mask_bitmap").performClick()
+        assertEquals(com.cactus.localchat.model.MirageMaskFormat.BITMAP, currentConfig.maskFormat)
+
+        composeRule.onNodeWithTag("mirage_task_form").performClick()
+        composeRule.onNodeWithTag("mirage_form_input").assertIsDisplayed()
+        composeRule.onNodeWithTag("mirage_lang_de").performClick()
+        assertEquals(com.cactus.localchat.model.MirageLanguage.GERMAN, currentConfig.language)
+    }
+
+    @Test
     fun zeroEmojisExistInUiStringsAndMainSourceFiles() {
         val projectDir = resolveProjectDir()
         val filesToScan = mutableListOf<File>()

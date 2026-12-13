@@ -282,7 +282,8 @@ class ChatViewModel(
             state.copy(
                 pendingAttachment = PendingAttachment(
                     imagePath = imagePath,
-                    deepDocumentOcr = false
+                    deepDocumentOcr = state.defaultDeepDocumentOcr,
+                    mirageConfig = state.defaultMirageConfig,
                 )
             )
         }
@@ -297,7 +298,20 @@ class ChatViewModel(
     fun setDeepDocumentOcr(enabled: Boolean) {
         _uiState.update { state ->
             state.copy(
+                defaultDeepDocumentOcr = enabled,
                 pendingAttachment = state.pendingAttachment?.copy(deepDocumentOcr = enabled)
+            )
+        }
+    }
+
+    fun updateMirageTaskConfig(config: com.cactus.localchat.model.MirageTaskConfig) {
+        _uiState.update { state ->
+            state.copy(
+                defaultMirageConfig = config,
+                pendingAttachment = state.pendingAttachment?.copy(
+                    deepDocumentOcr = false,
+                    mirageConfig = config,
+                )
             )
         }
     }
@@ -348,6 +362,7 @@ class ChatViewModel(
             userMessageId = userMessageId,
             imagePath = attachment?.imagePath,
             useDeepDoc = useDeepDoc,
+            mirageConfig = attachment?.mirageConfig ?: stateSnapshot.defaultMirageConfig,
             existingMirageOcr = null,
             activeModel = stateSnapshot.activeModel,
             temperature = stateSnapshot.config.temperature,
@@ -391,6 +406,7 @@ class ChatViewModel(
             userMessageId = lastUserMsg.id,
             imagePath = lastUserMsg.imagePath,
             useDeepDoc = lastUserMsg.usedDeepDocumentOcr,
+            mirageConfig = stateSnapshot.defaultMirageConfig,
             existingMirageOcr = lastUserMsg.mirageOcrResult,
             activeModel = stateSnapshot.activeModel,
             temperature = stateSnapshot.config.temperature,
@@ -403,6 +419,7 @@ class ChatViewModel(
         userMessageId: String,
         imagePath: String?,
         useDeepDoc: Boolean,
+        mirageConfig: com.cactus.localchat.model.MirageTaskConfig,
         existingMirageOcr: com.cactus.localchat.model.MirageOcrResult?,
         activeModel: ModelVariant,
         temperature: Float,
@@ -442,7 +459,7 @@ class ChatViewModel(
 
                 if (imagePath != null && !useDeepDoc) {
                     val parsedOcr = existingMirageOcr ?: withContext(ioDispatcher) {
-                        repository.runMirageOcr(imagePath, effectiveThreads)
+                        repository.runMirageOcr(imagePath, effectiveThreads, mirageConfig)
                     }.getOrElse { error -> throw error }
                     extractedMirageOcr = parsedOcr
                     _uiState.update { state ->
@@ -971,6 +988,21 @@ class ChatViewModel(
             if (ocr.objects.isNotEmpty()) {
                 appendLine("- **Objects:** ${ocr.objects.joinToString(", ")}")
             }
+            ocr.maskSummary?.let { masks ->
+                appendLine("- **Segmentation:** $masks")
+            }
+            if (ocr.relations.isNotEmpty()) {
+                appendLine("- **Relations:** ${ocr.relations.joinToString("; ") { "${it.subject} ${it.predicate} ${it.objectName}".trim() }}")
+            }
+            if (ocr.events.isNotEmpty()) {
+                appendLine("- **Events:** ${ocr.events.joinToString("; ") { "${it.actor} ${it.action} ${it.target}".trim() }}")
+            }
+            if (!ocr.reasoning.isNullOrBlank()) {
+                appendLine("- **Reasoning:** ${ocr.reasoning}")
+            }
+            if (ocr.formDecisions.isNotEmpty()) {
+                appendLine("- **Form Decisions:** ${ocr.formDecisions.joinToString("; ") { "${it.field}=${it.value}" }}")
+            }
             if (ocr.textBlocks.isNotEmpty()) {
                 appendLine()
                 appendLine("**Text Blocks:**")
@@ -1007,7 +1039,7 @@ class ChatViewModel(
                     appendLine("$roleLabel:")
                     appendLine(ocrContext)
                     append(
-                        "Based on the Cactus Mirage visual description, objects, and OCR text above, explain clearly what is shown in the image and respond to: ${message.content}"
+                        "Based on the Cactus Mirage visual description, objects, masks, relations, events, form decisions, and OCR text above, explain clearly what is shown in the image and respond to: ${message.content}"
                     )
                 } else if (message.role == MessageRole.USER && message.mirageOcrResult != null) {
                     appendLine("$roleLabel:")

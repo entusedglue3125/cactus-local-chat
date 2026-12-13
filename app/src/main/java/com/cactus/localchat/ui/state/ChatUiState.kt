@@ -5,6 +5,7 @@ import com.cactus.localchat.model.AutoUpdateConfig
 import com.cactus.localchat.model.AutoUpdateState
 import com.cactus.localchat.model.ChatMessage
 import com.cactus.localchat.model.InferenceConfig
+import com.cactus.localchat.model.MirageTaskConfig
 import com.cactus.localchat.model.MissingModelError
 import com.cactus.localchat.model.ModelDownloadProgress
 import com.cactus.localchat.model.ModelStorageInfo
@@ -13,7 +14,8 @@ import com.cactus.localchat.model.ThermalBatteryState
 
 data class PendingAttachment(
     val imagePath: String,
-    val deepDocumentOcr: Boolean = false
+    val deepDocumentOcr: Boolean = false,
+    val mirageConfig: MirageTaskConfig = MirageTaskConfig(),
 )
 
 data class ChatUiState(
@@ -39,4 +41,6 @@ data class ChatUiState(
     val ttftMs: Long? = null,
     val tokensPerSec: Float = 0f,
     val emittedTokenCount: Int = 0,
+    val defaultMirageConfig: MirageTaskConfig = MirageTaskConfig(),
+    val defaultDeepDocumentOcr: Boolean = false,
 )

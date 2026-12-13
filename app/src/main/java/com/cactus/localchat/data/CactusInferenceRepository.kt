@@ -9,7 +9,12 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.cactus.localchat.jni.CactusEngineBridge
 import com.cactus.localchat.jni.CactusJNI
 import com.cactus.localchat.jni.CactusTokenCallback
+import com.cactus.localchat.model.MirageDetectedObject
+import com.cactus.localchat.model.MirageFormDecision
 import com.cactus.localchat.model.MirageOcrResult
+import com.cactus.localchat.model.MirageSceneEvent
+import com.cactus.localchat.model.MirageSpatialRelation
+import com.cactus.localchat.model.MirageTaskConfig
 import com.cactus.localchat.model.ModelImportResult
 import com.cactus.localchat.model.ModelLoadResult
 import com.cactus.localchat.model.ModelStorageInfo
@@ -275,7 +280,8 @@ class CactusInferenceRepository(
 
     suspend fun runMirageOcr(
         imagePath: String,
-        threads: Int
+        threads: Int,
+        taskConfig: MirageTaskConfig = MirageTaskConfig()
     ): Result<MirageOcrResult> = withContext(ioDispatcher) {
         val expectedDir = modelDirectoryFor(ModelVariant.MIRAGE)
         val mirageFile = findMainModelFile(ModelVariant.MIRAGE)
@@ -315,35 +321,56 @@ class CactusInferenceRepository(
                 activeMirageHandle = handle
             }
 
-            val rawJson = engine.runMirageOcr(
+            val optionsJson = taskConfig.buildCactusOptionsJson()
+            val keywords = taskConfig.detectionKeywords.trim().takeIf { it.isNotEmpty() }
+            val rawJson = engine.runMirageTask(
                 mirageHandle = activeMirageHandle,
                 imagePath = imagePath,
+                optionsJson = optionsJson,
+                language = taskConfig.language.code,
+                keywords = keywords,
                 threads = boundedThreads
             )
             if (rawJson.isBlank()) {
+                val detail = engine.getLastError().trim()
+                val errMsg = if (detail.isNotEmpty()) {
+                    "Cactus Mirage failed: $detail"
+                } else {
+                    "Cactus Mirage returned empty OCR output"
+                }
                 return@withContext Result.failure(
-                    IllegalStateException("Cactus Mirage returned empty OCR output")
+                    IllegalStateException(errMsg)
                 )
             }
-            Result.success(parseMirageJson(rawJson))
+            Result.success(parseMirageJson(rawJson, taskConfig.language.code))
         }
     }
 
-    fun parseMirageJson(rawJson: String): MirageOcrResult {
+    fun parseMirageJson(rawJson: String, languageCode: String = "en"): MirageOcrResult {
         if (rawJson.isBlank()) {
             return MirageOcrResult(
                 sceneDescription = "",
                 objects = emptyList(),
                 textBlocks = emptyList(),
-                rawJson = rawJson
+                rawJson = rawJson,
+                languageCode = languageCode
             )
         }
 
         return try {
             val root = JSONObject(rawJson)
             val sceneParts = linkedSetOf<String>()
+            val sceneObj = root.optJSONObject("scene")
+            if (sceneObj != null) {
+                listOf("description", "summary", "setting", "lighting", "context")
+                    .forEach { key ->
+                        val v = sceneObj.optNonNullString(key).trim()
+                        if (v.isNotBlank()) sceneParts.add(v)
+                    }
+            }
             listOf("scene_description", "sceneDescription", "description", "scene", "caption", "summary")
                 .forEach { key ->
+                    if (key == "scene" && sceneObj != null) return@forEach
                     val candidate = root.optNonNullString(key).trim()
                     if (candidate.isNotBlank()) {
                         sceneParts.add(candidate)
@@ -352,30 +379,103 @@ class CactusInferenceRepository(
             val sceneDescription = sceneParts.joinToString(" — ")
 
             val objects = mutableListOf<String>()
+            val detectedObjects = mutableListOf<MirageDetectedObject>()
+            var maskObjectCount = 0
+            var totalPolygons = 0
+            var hasBitmapMask = false
             val objectsArray = root.optJSONArray("objects")
             if (objectsArray != null) {
                 for (i in 0 until objectsArray.length()) {
                     when (val item = objectsArray.opt(i)) {
                         is JSONObject -> {
-                            val label = listOf("label", "name", "class", "category")
+                            val label = listOf("name", "label", "class", "category")
                                 .firstNotNullOfOrNull { key ->
                                     item.optNonNullString(key).takeIf { it.isNotBlank() }
-                                }
+                                }?.trim()
                             if (!label.isNullOrBlank()) {
-                                objects.add(label.trim())
+                                objects.add(label)
+                                val idVal = if (item.has("id") && !item.isNull("id")) {
+                                    item.optInt("id", -1).takeIf { it >= 0 }
+                                } else {
+                                    null
+                                }
+                                val descVal = listOf("description", "attributes", "attr")
+                                    .firstNotNullOfOrNull { k ->
+                                        item.optNonNullString(k).takeIf { it.isNotBlank() }
+                                    }?.trim().orEmpty()
+                                val scoreVal = when {
+                                    !item.isNull("score") -> item.optDouble("score", 0.0).toFloat()
+                                    !item.isNull("confidence") -> item.optDouble("confidence", 0.0).toFloat()
+                                    else -> 0f
+                                }
+                                val bbox = parseBoundingBox(item)
+                                val posVal = item.optNonNullString("position").trim().takeIf { it.isNotBlank() }
+                                val countVal = if (item.has("count") && !item.isNull("count")) {
+                                    item.optInt("count", -1).takeIf { it >= 0 }
+                                } else {
+                                    null
+                                }
+                                val maskObj = item.opt("mask")?.takeIf { it !== JSONObject.NULL }
+                                var polyCount = 0
+                                var hasMask = false
+                                when (maskObj) {
+                                    is JSONArray -> {
+                                        hasMask = true
+                                        polyCount = maskObj.length()
+                                    }
+                                    is JSONObject -> {
+                                        hasMask = true
+                                        val polys = maskObj.optJSONArray("polygons")
+                                        if (polys != null) polyCount = polys.length()
+                                        if (maskObj.has("counts") || maskObj.has("size")) hasBitmapMask = true
+                                    }
+                                }
+                                if (hasMask) {
+                                    maskObjectCount += 1
+                                    totalPolygons += polyCount
+                                }
+                                detectedObjects.add(
+                                    MirageDetectedObject(
+                                        id = idVal,
+                                        name = label,
+                                        description = descVal,
+                                        confidence = scoreVal,
+                                        boundingBox = bbox,
+                                        position = posVal,
+                                        count = countVal,
+                                        hasMask = hasMask,
+                                        polygonCount = polyCount
+                                    )
+                                )
                             }
                         }
                         else -> {
                             val value = objectsArray.optNonNullString(i).trim()
                             if (value.isNotEmpty()) {
                                 objects.add(value)
+                                detectedObjects.add(MirageDetectedObject(name = value))
                             }
                         }
                     }
                 }
             }
 
-            val blocksArray = listOf("text_blocks", "blocks", "ocr_blocks", "text", "lines")
+            val rootMask = root.opt("mask")?.takeIf { it !== JSONObject.NULL }
+            if (rootMask is JSONObject) {
+                if (rootMask.has("counts") || rootMask.has("size")) hasBitmapMask = true
+                val polys = rootMask.optJSONArray("polygons")
+                if (polys != null && totalPolygons == 0) totalPolygons = polys.length()
+                if (maskObjectCount == 0 && (hasBitmapMask || totalPolygons > 0)) maskObjectCount = 1
+            }
+
+            val maskSummary = when {
+                maskObjectCount > 0 && totalPolygons > 0 -> "$maskObjectCount mask(s), $totalPolygons polygon(s)"
+                maskObjectCount > 0 && hasBitmapMask -> "$maskObjectCount RLE bitmap mask(s)"
+                maskObjectCount > 0 -> "$maskObjectCount segmentation mask(s)"
+                else -> null
+            }
+
+            val blocksArray = listOf("text_blocks", "regions", "blocks", "ocr_blocks", "text", "lines")
                 .firstNotNullOfOrNull { key -> root.optJSONArray(key) }
             val textBlocks = mutableListOf<OcrTextBlock>()
             if (blocksArray != null) {
@@ -384,6 +484,7 @@ class CactusInferenceRepository(
                     when (item) {
                         is JSONObject -> {
                             val text = item.optNonNullString("text")
+                                .ifBlank { item.optNonNullString("string") }
                             val confidence = when {
                                 !item.isNull("confidence") -> item.optDouble("confidence", 0.0).toFloat()
                                 !item.isNull("score") -> item.optDouble("score", 0.0).toFloat()
@@ -413,18 +514,80 @@ class CactusInferenceRepository(
                 }
             }
 
+            val relations = mutableListOf<MirageSpatialRelation>()
+            val relArray = root.optJSONArray("relations")
+            if (relArray != null) {
+                for (i in 0 until relArray.length()) {
+                    val item = relArray.optJSONObject(i) ?: continue
+                    val subject = item.optNonNullString("subject").trim()
+                    val predicate = item.optNonNullString("predicate").trim()
+                    val obj = item.optNonNullString("object").trim()
+                    if (subject.isNotEmpty() || predicate.isNotEmpty() || obj.isNotEmpty()) {
+                        relations.add(MirageSpatialRelation(subject, predicate, obj))
+                    }
+                }
+            }
+
+            val events = mutableListOf<MirageSceneEvent>()
+            val eventsArray = root.optJSONArray("events")
+            if (eventsArray != null) {
+                for (i in 0 until eventsArray.length()) {
+                    val item = eventsArray.optJSONObject(i) ?: continue
+                    val actor = item.optNonNullString("actor").trim()
+                    val action = item.optNonNullString("action").trim()
+                    val target = item.optNonNullString("target").trim()
+                    if (actor.isNotEmpty() || action.isNotEmpty() || target.isNotEmpty()) {
+                        events.add(MirageSceneEvent(actor, action, target))
+                    }
+                }
+            }
+
+            val reasoning = root.optNonNullString("reasoning").trim().takeIf { it.isNotEmpty() }
+
+            val formDecisions = mutableListOf<MirageFormDecision>()
+            val formObj = root.optJSONObject("form")
+            if (formObj != null) {
+                val keys = formObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    when (val fieldVal = formObj.opt(key)) {
+                        is JSONObject -> {
+                            val valueStr = fieldVal.optNonNullString("value").ifBlank { fieldVal.toString() }
+                            val prob = if (!fieldVal.isNull("probability")) {
+                                fieldVal.optDouble("probability", Double.NaN).toFloat().takeUnless { it.isNaN() }
+                            } else {
+                                null
+                            }
+                            formDecisions.add(MirageFormDecision(key, valueStr, prob))
+                        }
+                        else -> {
+                            val valueStr = fieldVal?.takeIf { it !== JSONObject.NULL }?.toString() ?: "null"
+                            formDecisions.add(MirageFormDecision(key, valueStr, null))
+                        }
+                    }
+                }
+            }
+
             MirageOcrResult(
                 sceneDescription = sceneDescription,
                 objects = objects,
                 textBlocks = textBlocks,
-                rawJson = rawJson
+                rawJson = rawJson,
+                detectedObjects = detectedObjects,
+                relations = relations,
+                events = events,
+                reasoning = reasoning,
+                formDecisions = formDecisions,
+                maskSummary = maskSummary,
+                languageCode = languageCode
             )
         } catch (_: JSONException) {
             MirageOcrResult(
                 sceneDescription = rawJson.trim(),
                 objects = emptyList(),
                 textBlocks = emptyList(),
-                rawJson = rawJson
+                rawJson = rawJson,
+                languageCode = languageCode
             )
         }
     }
@@ -520,11 +683,50 @@ class CactusInferenceRepository(
         return buildString {
             appendLine("<ocr_context>")
             appendLine("scene: ${result.sceneDescription}")
-            appendLine("objects: ${result.objects.joinToString(", ")}")
+            if (result.detectedObjects.isNotEmpty()) {
+                val objDetails = result.detectedObjects.joinToString(", ") { obj ->
+                    buildString {
+                        if (obj.id != null) append("#${obj.id} ")
+                        append(obj.name)
+                        if (obj.description.isNotBlank()) append(" (${obj.description})")
+                        if (obj.confidence > 0f) append(" score=${String.format(Locale.US, "%.2f", obj.confidence)}")
+                        if (!obj.position.isNullOrBlank()) append(" pos=${obj.position}")
+                        if (obj.boundingBox != null) {
+                            append(" box=[${obj.boundingBox.left.toInt()},${obj.boundingBox.top.toInt()},${obj.boundingBox.right.toInt()},${obj.boundingBox.bottom.toInt()}]")
+                        }
+                    }
+                }
+                appendLine("objects: $objDetails")
+            } else {
+                appendLine("objects: ${result.objects.joinToString(", ")}")
+            }
+            result.maskSummary?.let { appendLine("masks: $it") }
             appendLine("text_blocks:")
             result.textBlocks.forEach { block ->
                 val conf = String.format(Locale.US, "%.2f", block.confidence)
                 appendLine("- [conf=$conf] ${block.text}")
+            }
+            if (result.relations.isNotEmpty()) {
+                appendLine("relations:")
+                result.relations.forEach { rel ->
+                    appendLine("- ${rel.subject} ${rel.predicate} ${rel.objectName}".trim())
+                }
+            }
+            if (result.events.isNotEmpty()) {
+                appendLine("events:")
+                result.events.forEach { ev ->
+                    appendLine("- ${ev.actor} ${ev.action} ${ev.target}".trim())
+                }
+            }
+            if (!result.reasoning.isNullOrBlank()) {
+                appendLine("reasoning: ${result.reasoning}")
+            }
+            if (result.formDecisions.isNotEmpty()) {
+                appendLine("form_decisions:")
+                result.formDecisions.forEach { form ->
+                    val prob = form.probability?.let { " (prob=${String.format(Locale.US, "%.2f", it)})" } ?: ""
+                    appendLine("- ${form.field}: ${form.value}$prob")
+                }
             }
             if (!compact) {
                 val trimmedJson = if (result.rawJson.length > MAX_PROMPT_RAW_JSON_CHARS) {

@@ -105,6 +105,7 @@ import com.cactus.localchat.model.AppUpdateStatus
 import com.cactus.localchat.model.ChatMessage
 import com.cactus.localchat.model.MessageRole
 import com.cactus.localchat.model.MirageOcrResult
+import com.cactus.localchat.model.MirageTaskConfig
 import com.cactus.localchat.model.MissingModelError
 import com.cactus.localchat.model.ModelDownloadProgress
 import com.cactus.localchat.model.ModelDownloadStatus
@@ -144,6 +145,7 @@ fun ChatScreen(
     onUpdateSystemPrompt: (String) -> Unit = {},
     onRegenerateLastResponse: () -> Unit = {},
     onUpdateCpuThreads: (Int) -> Unit = {},
+    onUpdateMirageConfig: (MirageTaskConfig) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var draftText by rememberSaveable { mutableStateOf("") }
@@ -393,6 +395,7 @@ fun ChatScreen(
                         attachment = attachment,
                         onToggleDeepDocumentOcr = onToggleDeepDocumentOcr,
                         onClearAttachment = onClearAttachment,
+                        onUpdateMirageConfig = onUpdateMirageConfig,
                     )
                 }
 
@@ -1223,9 +1226,70 @@ private fun MirageOcrDetailsChip(
                             ),
                         )
                     }
-                    if (ocrResult.objects.isNotEmpty()) {
+                    if (ocrResult.detectedObjects.isNotEmpty()) {
+                        val objectSummary = ocrResult.detectedObjects.joinToString("\n") { obj ->
+                            buildString {
+                                append("- ")
+                                if (obj.id != null) append("#${obj.id} ")
+                                append(obj.name)
+                                if (obj.description.isNotBlank()) append(" (${obj.description})")
+                                if (obj.confidence > 0f) append(" [${(obj.confidence * 100).toInt()}%]")
+                                if (!obj.position.isNullOrBlank()) append(" @ ${obj.position}")
+                                if (obj.boundingBox != null) {
+                                    append(" box=[${obj.boundingBox.left.toInt()},${obj.boundingBox.top.toInt()},${obj.boundingBox.right.toInt()},${obj.boundingBox.bottom.toInt()}]")
+                                }
+                                if (obj.hasMask) {
+                                    append(if (obj.polygonCount > 0) " [mask:${obj.polygonCount}p]" else " [mask]")
+                                }
+                            }
+                        }
+                        Text(
+                            text = "Objects:\n$objectSummary",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else if (ocrResult.objects.isNotEmpty()) {
                         Text(
                             text = "Objects: ${ocrResult.objects.joinToString(", ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    ocrResult.maskSummary?.let { masks ->
+                        Text(
+                            text = "Segmentation: $masks",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (ocrResult.relations.isNotEmpty()) {
+                        val relLines = ocrResult.relations.joinToString("\n") { rel ->
+                            "- ${rel.subject} ${rel.predicate} ${rel.objectName}".trim()
+                        }
+                        Text(
+                            text = "Spatial Relations:\n$relLines",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (ocrResult.events.isNotEmpty()) {
+                        val eventLines = ocrResult.events.joinToString("\n") { ev ->
+                            "- ${ev.actor} ${ev.action} ${ev.target}".trim()
+                        }
+                        Text(
+                            text = "Events:\n$eventLines",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (!ocrResult.reasoning.isNullOrBlank()) {
+                        Text(
+                            text = "Reasoning: ${ocrResult.reasoning}",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    if (ocrResult.formDecisions.isNotEmpty()) {
+                        val formLines = ocrResult.formDecisions.joinToString("\n") { form ->
+                            val prob = form.probability?.let { " (${(it * 100).toInt()}%)" } ?: ""
+                            "- ${form.field}: ${form.value}$prob"
+                        }
+                        Text(
+                            text = "Form Decisions:\n$formLines",
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
