@@ -205,4 +205,25 @@ class OfflinePrivacyAndManifestTest {
         CactusJNI.cancelGeneration(1L)
         CactusJNI.destroy(1L)
     }
+
+    @Test
+    fun bundledCactusEngineDoesNotDependOnMissingLibcppShared() {
+        val projectDir = resolveProjectDir()
+        val jniDir = File(projectDir, "app/src/main/jniLibs/arm64-v8a")
+        val soFile = File(jniDir, "libcactus_engine.so")
+        assertTrue("Expected ${soFile.absolutePath}", soFile.isFile)
+        val hasBundledLibcpp = File(jniDir, "libc++_shared.so").isFile
+        if (!hasBundledLibcpp) {
+            val bytes = soFile.readBytes()
+            val needle = "libc++_shared.so".encodeToByteArray()
+            val containsRef = bytes.indices.any { start ->
+                start + needle.size <= bytes.size &&
+                    needle.indices.all { i -> bytes[start + i] == needle[i] }
+            }
+            assertFalse(
+                "libcactus_engine.so must be statically linked against libstdc++ when libc++_shared.so is not bundled",
+                containsRef
+            )
+        }
+    }
 }
