@@ -437,4 +437,32 @@ class ChatViewModelPipelineTest {
         assertTrue(followUpPrompt.contains("ChatViewModel.kt"))
         assertFalse("Follow-up turn compacts out verbose raw_json", followUpPrompt.contains("raw_json:"))
     }
+
+    @Test
+    fun emptyGemmaResponseFallsBackToMirageExtractedSummary() = runTest(mainDispatcherRule.dispatcher) {
+        createDummyModelFile(context, ModelVariant.GEMMA_4_E4B)
+        createDummyModelFile(context, ModelVariant.MIRAGE)
+        fakeEngine.mirageJsonResponse = """
+            {
+              "description": "Printed invoice on wooden desk",
+              "objects": ["paper"],
+              "text": [{"text": "Amount Due: $99.00", "confidence": 0.97}]
+            }
+        """.trimIndent()
+        fakeEngine.tokensToEmit = emptyList()
+
+        val vm = createViewModel(this)
+        vm.attachImage("/tmp/empty_llm_test.jpg")
+        vm.sendMessage("Explain this")
+
+        waitForIdleCondition(this) {
+            !vm.uiState.value.isGenerating &&
+                vm.uiState.value.messages.any { it.role == MessageRole.ASSISTANT && !it.isStreaming && it.content.isNotBlank() }
+        }
+
+        val assistantMsg = vm.uiState.value.messages.last { it.role == MessageRole.ASSISTANT }
+        assertTrue(assistantMsg.content.contains("Printed invoice on wooden desk"))
+        assertTrue(assistantMsg.content.contains("Amount Due: $99.00"))
+        assertTrue(assistantMsg.content.contains("returned an empty response"))
+    }
 }

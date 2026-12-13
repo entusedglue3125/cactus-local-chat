@@ -329,7 +329,23 @@ class ChatViewModel(
 
         val myGenerationId = ++activeGenerationId
         generationJob = viewModelScope.launch {
-            var assistantAdded = false
+            val assistantPlaceholder = ChatMessage(
+                id = assistantMessageId,
+                role = MessageRole.ASSISTANT,
+                content = "",
+                usedDeepDocumentOcr = useDeepDoc,
+                modelLabel = targetModel.displayName,
+                isStreaming = true,
+                pausedReason = if (attachment != null && !useDeepDoc) {
+                    "Mirage analyzing image..."
+                } else {
+                    null
+                }
+            )
+            var assistantAdded = true
+            _uiState.update { state ->
+                state.copy(messages = state.messages + assistantPlaceholder)
+            }
             var extractedMirageOcr: com.cactus.localchat.model.MirageOcrResult? = null
             try {
                 val ocrContext: String?
@@ -344,15 +360,18 @@ class ChatViewModel(
                     _uiState.update { state ->
                         state.copy(
                             messages = state.messages.map { msg ->
-                                if (msg.id == userMessageId) {
-                                    msg.copy(mirageOcrResult = parsedOcr)
-                                } else {
-                                    msg
+                                when (msg.id) {
+                                    userMessageId -> msg.copy(mirageOcrResult = parsedOcr)
+                                    assistantMessageId -> msg.copy(
+                                        pausedReason = "${targetModel.displayName} reading Mirage output..."
+                                    )
+                                    else -> msg
                                 }
                             }
                         )
                     }
-                    ocrContext = repository.formatOcrContext(parsedOcr)
+                    // Pass compact Mirage summary (scene + objects + text blocks) to Gemma 4 without bbox JSON noise.
+                    ocrContext = repository.formatOcrContext(parsedOcr, compact = true)
                     streamImagePath = null
                 } else if (attachment != null) {
                     ocrContext = null
@@ -365,7 +384,7 @@ class ChatViewModel(
                 val historyBudget = (nCtx - (ocrContext?.let(::estimateMessageTokens) ?: 0))
                     .coerceAtLeast(MIN_HISTORY_TOKEN_BUDGET + DEFAULT_RESERVED_RESPONSE_TOKENS)
                 val historyForPrompt = trimConversationHistory(
-                    messages = _uiState.value.messages,
+                    messages = _uiState.value.messages.filterNot { it.id == assistantMessageId },
                     maxContextTokens = historyBudget
                 )
                 val prompt = buildPrompt(
@@ -373,19 +392,6 @@ class ChatViewModel(
                     activeTurnId = userMessageId,
                     ocrContext = ocrContext
                 )
-
-                val assistantPlaceholder = ChatMessage(
-                    id = assistantMessageId,
-                    role = MessageRole.ASSISTANT,
-                    content = "",
-                    usedDeepDocumentOcr = useDeepDoc,
-                    modelLabel = targetModel.displayName,
-                    isStreaming = true
-                )
-                assistantAdded = true
-                _uiState.update { state ->
-                    state.copy(messages = state.messages + assistantPlaceholder)
-                }
 
                 val contentBuilder = StringBuilder()
                 repository.generateStream(
@@ -403,7 +409,7 @@ class ChatViewModel(
                         state.copy(
                             messages = state.messages.map { msg ->
                                 if (msg.id == assistantMessageId) {
-                                    msg.copy(content = accumulated)
+                                    msg.copy(content = accumulated, pausedReason = null)
                                 } else {
                                     msg
                                 }
@@ -413,12 +419,27 @@ class ChatViewModel(
                 }
 
                 if (activeGenerationId != myGenerationId) return@launch
+                val finalGenerated = contentBuilder.toString().trim()
+                val emptyFallback = if (finalGenerated.isEmpty() && extractedMirageOcr != null) {
+                    formatMirageOnlySummary(
+                        ocr = extractedMirageOcr,
+                        missingLlm = targetModel,
+                        noteOverride = "${targetModel.displayName} returned an empty response; showing Cactus Mirage output above."
+                    )
+                } else {
+                    null
+                }
                 _uiState.update { state ->
                     state.copy(
                         isGenerating = false,
                         messages = state.messages.map { msg ->
                             if (msg.id == assistantMessageId) {
-                                msg.copy(isStreaming = false)
+                                msg.copy(
+                                    content = emptyFallback ?: msg.content,
+                                    modelLabel = if (emptyFallback != null) ModelVariant.MIRAGE.displayName else msg.modelLabel,
+                                    isStreaming = false,
+                                    pausedReason = null
+                                )
                             } else {
                                 msg
                             }
@@ -824,7 +845,8 @@ class ChatViewModel(
 
     private fun formatMirageOnlySummary(
         ocr: com.cactus.localchat.model.MirageOcrResult,
-        missingLlm: ModelVariant
+        missingLlm: ModelVariant,
+        noteOverride: String? = null
     ): String {
         return buildString {
             appendLine("**Cactus Mirage OCR Extracted:**")
@@ -845,7 +867,7 @@ class ChatViewModel(
                 appendLine("_No text blocks detected._")
             }
             appendLine()
-            append("_Note: ${missingLlm.displayName} is not installed yet. Download it in Model Manager for full conversational reasoning over OCR._")
+            append("_Note: ${noteOverride ?: "${missingLlm.displayName} is not installed yet. Download it in Model Manager for full conversational reasoning over OCR."}_")
         }
     }
 

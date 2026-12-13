@@ -556,9 +556,10 @@ std::string format_gemma4_turn_prompt(const std::string& raw_prompt) {
     if (raw_prompt.find("<|turn>") != std::string::npos) {
         return raw_prompt;
     }
-    std::string formatted;
+    std::string formatted = "<|turn>system\nYou are a helpful offline assistant. When <ocr_context> is present, read the Cactus Mirage scene description, objects, and OCR text and explain clearly what is shown in the image.<turn|>\n";
     std::string current_role;
     std::string current_body;
+    bool in_ocr_context = false;
 
     auto flush_turn = [&]() {
         if (current_role.empty()) return;
@@ -580,15 +581,19 @@ std::string format_gemma4_turn_prompt(const std::string& raw_prompt) {
             ? raw_prompt.substr(pos)
             : raw_prompt.substr(pos, next_nl - pos);
 
-        if (line.rfind("User:", 0) == 0) {
+        if (line == "<ocr_context>") {
+            in_ocr_context = true;
+        }
+
+        if (!in_ocr_context && line.rfind("User:", 0) == 0) {
             flush_turn();
             current_role = "user";
             current_body = line.size() > 5 && line[5] == ' ' ? line.substr(6) : line.substr(5);
-        } else if (line.rfind("Assistant:", 0) == 0) {
+        } else if (!in_ocr_context && line.rfind("Assistant:", 0) == 0) {
             flush_turn();
             current_role = "model";
             current_body = line.size() > 10 && line[10] == ' ' ? line.substr(11) : line.substr(10);
-        } else if (line.rfind("System:", 0) == 0) {
+        } else if (!in_ocr_context && line.rfind("System:", 0) == 0) {
             flush_turn();
             current_role = "system";
             current_body = line.size() > 7 && line[7] == ' ' ? line.substr(8) : line.substr(7);
@@ -600,12 +605,16 @@ std::string format_gemma4_turn_prompt(const std::string& raw_prompt) {
             current_body += line;
         }
 
+        if (line == "</ocr_context>") {
+            in_ocr_context = false;
+        }
+
         if (next_nl == std::string::npos) break;
         pos = next_nl + 1;
     }
     flush_turn();
-    if (formatted.empty()) {
-        formatted = "<|turn>user\n" + raw_prompt + "<turn|>\n";
+    if (formatted.find("<|turn>user\n") == std::string::npos) {
+        formatted += "<|turn>user\n" + raw_prompt + "<turn|>\n";
     }
     formatted += "<|turn>model\n";
     return formatted;
@@ -973,8 +982,11 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
     }
 
     int32_t n_decoded = 0;
+    int32_t n_channel_tokens = 0;
+    const int32_t max_channel_tokens = 512;
+    bool in_channel = false;
     std::string pending_utf8;
-    while (n_decoded < bounded_max_tokens && n_past < handle->n_ctx) {
+    while ((n_decoded < bounded_max_tokens + n_channel_tokens) && n_past < handle->n_ctx) {
         if (handle->cancel_requested.load()) {
             break;
         }
@@ -983,25 +995,46 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeGenerate(
             break;
         }
 
-        char buf[256];
-        int32_t n_bytes = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, false);
-        if (n_bytes > 0) {
-            pending_utf8.append(buf, static_cast<size_t>(n_bytes));
-            std::u16string utf16 = pop_complete_utf8_to_utf16(pending_utf8);
-            if (!utf16.empty() && callback && on_token_mid) {
-                jstring jtok = env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
-                if (!jtok) {
-                    if (env->ExceptionCheck()) env->ExceptionClear();
-                    break;
-                }
-                jboolean cont = env->CallBooleanMethod(callback, on_token_mid, jtok);
-                env->DeleteLocalRef(jtok);
-                if (env->ExceptionCheck()) {
-                    env->ExceptionClear();
-                    break;
-                }
-                if (cont != JNI_TRUE) {
-                    break;
+        char sp_buf[256];
+        int32_t sp_bytes = llama_token_to_piece(vocab, new_token, sp_buf, sizeof(sp_buf), 0, true);
+        if (sp_bytes > 0) {
+            std::string sp_piece(sp_buf, static_cast<size_t>(sp_bytes));
+            if (sp_piece == "<turn|>" || sp_piece == "<|turn>" ||
+                sp_piece == "<end_of_turn>" || sp_piece == "<eos>") {
+                break;
+            }
+            if (sp_piece == "<|channel>") {
+                in_channel = true;
+                pending_utf8.clear();
+            } else if (sp_piece == "<channel|>") {
+                in_channel = false;
+                pending_utf8.clear();
+            }
+        }
+
+        if (in_channel && n_channel_tokens < max_channel_tokens) {
+            n_channel_tokens += 1;
+        } else if (!in_channel) {
+            char buf[256];
+            int32_t n_bytes = llama_token_to_piece(vocab, new_token, buf, sizeof(buf), 0, false);
+            if (n_bytes > 0) {
+                pending_utf8.append(buf, static_cast<size_t>(n_bytes));
+                std::u16string utf16 = pop_complete_utf8_to_utf16(pending_utf8);
+                if (!utf16.empty() && callback && on_token_mid) {
+                    jstring jtok = env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
+                    if (!jtok) {
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                        break;
+                    }
+                    jboolean cont = env->CallBooleanMethod(callback, on_token_mid, jtok);
+                    env->DeleteLocalRef(jtok);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                        break;
+                    }
+                    if (cont != JNI_TRUE) {
+                        break;
+                    }
                 }
             }
         }
@@ -1126,7 +1159,7 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
         return env->NewStringUTF("");
     }
 
-    const char* primary_opts = R"({"sections":["description","scene","objects","text"],"fields":["bbox","conf"]})";
+    const char* primary_opts = R"({"sections":["description","scene","objects","text"],"fields":["bbox","conf"],"dense_text":true})";
     int rc = cactus_describe(
         rgb.data(),
         width,
@@ -1137,22 +1170,15 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
         output.data(),
         static_cast<int>(output.size())
     );
-    if (rc < 0) {
-        std::memset(output.data(), 0, output.size());
-        rc = cactus_describe(
-            rgb.data(),
-            width,
-            height,
-            R"({"sections":["description","objects","text"],"fields":["bbox","conf"]})",
-            nullptr,
-            nullptr,
-            output.data(),
-            static_cast<int>(output.size())
-        );
+    std::string best_json;
+    if (rc >= 0 && output[0] != '\0') {
+        best_json.assign(output.data());
     }
-    if (rc < 0) {
+    const bool has_desc = best_json.find("\"description\"") != std::string::npos ||
+                          best_json.find("\"scene\"") != std::string::npos;
+    if (rc < 0 || !has_desc) {
         std::memset(output.data(), 0, output.size());
-        rc = cactus_describe(
+        int rc_fallback = cactus_describe(
             rgb.data(),
             width,
             height,
@@ -1162,15 +1188,21 @@ Java_com_cactus_localchat_jni_CactusJNI_nativeRunMirageOcr(
             output.data(),
             static_cast<int>(output.size())
         );
+        if (rc_fallback >= 0 && output[0] != '\0') {
+            std::string fb_json(output.data());
+            if (best_json.empty() || fb_json.size() > best_json.size()) {
+                best_json = std::move(fb_json);
+            }
+            rc = rc_fallback;
+        }
     }
 
-    if (rc < 0) {
+    if (best_json.empty() && rc < 0) {
         LOGE("nativeRunMirageOcr: cactus_describe failed: %s", cactus_last_error() ? cactus_last_error() : "unknown");
         return env->NewStringUTF("");
     }
 
-    std::string json_out(output.data());
-    std::u16string utf16 = pop_complete_utf8_to_utf16(json_out);
+    std::u16string utf16 = pop_complete_utf8_to_utf16(best_json);
     return env->NewString(reinterpret_cast<const jchar*>(utf16.data()), static_cast<jsize>(utf16.size()));
 }
 

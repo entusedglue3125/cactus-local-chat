@@ -546,7 +546,7 @@ class CactusInferenceRepository(
         nCtx: Int,
         temperature: Float,
         threads: Int,
-        maxTokens: Int = 512,
+        maxTokens: Int = 1024,
         interTokenDelayMsProvider: () -> Long = { 0L }
     ): Flow<String> = channelFlow {
         val tokenChannel = Channel<String>(Channel.RENDEZVOUS)
